@@ -195,6 +195,8 @@ pub struct Event {
     pub is_all_day: Option<bool>,
     #[serde(default)]
     pub response_requested: Option<bool>,
+    #[serde(default)]
+    pub show_as: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

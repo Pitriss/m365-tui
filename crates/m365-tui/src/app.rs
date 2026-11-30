@@ -514,6 +514,17 @@ pub const PRESENCE_OPTIONS: &[PresenceOption] = &[
     },
 ];
 
+/// Extra picker row below the six normal presence choices.
+pub const PRESENCE_OVERRIDE_ROW: usize = PRESENCE_OPTIONS.len();
+pub const PRESENCE_PICKER_LEN: usize = PRESENCE_OPTIONS.len() + 1;
+
+#[derive(Debug, Clone)]
+pub struct PresenceCalendarOverride {
+    pub subject: String,
+    pub until: chrono::DateTime<chrono::Utc>,
+    pub applied: bool,
+}
+
 /// How long each presence session is asserted for.
 pub const PRESENCE_SESSION_LEASE: &str = "PT1H";
 
@@ -1332,6 +1343,8 @@ pub struct App {
     /// Preferred-presence operation that must run immediately before the next
     /// serialized app-session write. Newer user choices replace older queued ones.
     presence_preference_pending: Option<PresencePreferenceAction>,
+    /// Optional calendar-bounded manual override selected from the Presence popup.
+    pub presence_calendar_override: Option<PresenceCalendarOverride>,
     /// Resident memory in KiB, refreshed on each tick.
     pub rss_kb: Option<u64>,
     /// Copy of `status` as of the last tick, plus how many ticks it has been
@@ -2604,6 +2617,52 @@ fn calendar_event_intersects_month(event: &CalEvent, month_offset: i32) -> bool 
     event_start < next_month && event_end >= month_start
 }
 
+fn presence_calendar_override_candidate(
+    event: &CalEvent,
+    now: &chrono::DateTime<chrono::Local>,
+) -> Option<PresenceCalendarOverride> {
+    if event.is_cancelled.unwrap_or(false) || event.is_all_day.unwrap_or(false) {
+        return None;
+    }
+    if event
+        .response_status
+        .as_ref()
+        .and_then(|status| status.response.as_deref())
+        .is_some_and(|response| response.eq_ignore_ascii_case("declined"))
+    {
+        return None;
+    }
+
+    let show_as = event.show_as.as_deref().unwrap_or("").to_ascii_lowercase();
+    if matches!(show_as.as_str(), "free" | "workingelsewhere") {
+        return None;
+    }
+
+    let start = event
+        .start
+        .as_ref()
+        .and_then(calendar_state_local_datetime)?;
+    let end = event.end.as_ref().and_then(calendar_state_local_datetime)?;
+    let now_ts = now.timestamp();
+    if start.timestamp() > now_ts || end.timestamp() <= now_ts {
+        return None;
+    }
+
+    let subject = event
+        .subject
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("(untitled event)")
+        .to_string();
+
+    Some(PresenceCalendarOverride {
+        subject,
+        until: end.with_timezone(&chrono::Utc),
+        applied: false,
+    })
+}
+
 fn mouse_wheel_delta(kind: MouseEventKind) -> Option<i32> {
     match kind {
         MouseEventKind::ScrollUp => Some(-1),
@@ -2723,6 +2782,7 @@ impl App {
             presence_state,
             presence_activity,
             presence_preference_pending: None,
+            presence_calendar_override: None,
             rss_kb: read_rss_kb(),
             last_status: String::new(),
             status_ticks: 0,
@@ -3457,8 +3517,18 @@ impl App {
             },
             None => None,
         };
+        let (preferred_expiration, session_expiration) = self
+            .presence_calendar_override_expirations()
+            .map(|(preferred, session)| (Some(preferred), Some(session)))
+            .unwrap_or((None, None));
 
-        self.spawn_presence_session_write(write, preference, requested);
+        self.spawn_presence_session_write(
+            write,
+            preference,
+            requested,
+            preferred_expiration,
+            session_expiration,
+        );
     }
 
     fn spawn_presence_session_write(
@@ -3466,6 +3536,8 @@ impl App {
         write: PresenceWrite,
         preference: Option<PresencePreferenceAction>,
         requested: Option<String>,
+        preferred_expiration: Option<String>,
+        session_expiration: Option<String>,
     ) {
         let s = self.session.clone();
         let tx = self.tx.clone();
@@ -3478,7 +3550,15 @@ impl App {
                         availability,
                         activity,
                         ..
-                    } => people::set_preferred_presence(&s.graph, availability, activity).await,
+                    } => {
+                        people::set_preferred_presence(
+                            &s.graph,
+                            availability,
+                            activity,
+                            preferred_expiration.as_deref(),
+                        )
+                        .await
+                    }
                     PresencePreferenceAction::Clear => {
                         people::clear_preferred_presence(&s.graph).await
                     }
@@ -3506,7 +3586,9 @@ impl App {
                         &client_id,
                         availability,
                         activity,
-                        PRESENCE_SESSION_LEASE,
+                        session_expiration
+                            .as_deref()
+                            .unwrap_or(PRESENCE_SESSION_LEASE),
                     )
                     .await
                 }
@@ -3657,7 +3739,17 @@ impl App {
     /// Apply a chosen status. Preferred presence and the app-session update are
     /// performed by one serialized presence operation, preserving their order.
     fn set_presence(&mut self, opt: &'static PresenceOption) {
-        if self.session.config.presence_primary
+        if self
+            .presence_calendar_override
+            .as_ref()
+            .is_some_and(|state| chrono::Utc::now() >= state.until)
+        {
+            self.expire_presence_calendar_override_if_due();
+            return;
+        }
+
+        if self.presence_calendar_override.is_none()
+            && self.session.config.presence_primary
             && opt.preferred == AVAILABLE
             && opt.session == Some(AVAILABLE)
         {
@@ -3670,6 +3762,16 @@ impl App {
             self.presence_preference_pending = Some(PresencePreferenceAction::Clear);
             self.pump_presence_session_write();
             return;
+        }
+
+        if let Some(state) = self.presence_calendar_override.as_mut() {
+            state.applied = true;
+            let until = state
+                .until
+                .with_timezone(&chrono::Local)
+                .format("%H:%M")
+                .to_string();
+            self.status = format!("overriding presence to {} until {until}…", opt.label);
         }
 
         self.presence_state.set_manual(opt.session);
@@ -3689,6 +3791,7 @@ impl App {
     }
 
     fn clear_presence(&mut self) {
+        self.presence_calendar_override = None;
         let primary =
             self.session.config.presence_primary && self.session.config.can_write_presence();
         self.presence_state
@@ -4024,6 +4127,70 @@ impl App {
         let read = !is_read;
         self.status = format!("marking as {}…", if read { "read" } else { "unread" });
         self.set_mail_read(id, read);
+    }
+
+    fn current_presence_calendar_override(&self) -> Option<PresenceCalendarOverride> {
+        let now = chrono::Local::now();
+        self.calendar_reminder_events
+            .iter()
+            .chain(self.calendar.events.iter())
+            .filter_map(|event| presence_calendar_override_candidate(event, &now))
+            .max_by(|left, right| left.until.cmp(&right.until))
+    }
+
+    fn refresh_presence_calendar_context(&self) {
+        let now = chrono::Utc::now();
+        let start =
+            (now - chrono::Duration::minutes(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let end =
+            (now + chrono::Duration::hours(4)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let s = self.session.clone();
+        self.spawn(async move {
+            Ok(AppMessage::CalendarReminders(
+                calendar::calendar_view(&s.graph, &start, &end).await?,
+            ))
+        });
+    }
+
+    fn presence_calendar_override_expirations(&self) -> Option<(String, String)> {
+        let state = self.presence_calendar_override.as_ref()?;
+        if !state.applied {
+            return None;
+        }
+
+        let remaining = state
+            .until
+            .signed_duration_since(chrono::Utc::now())
+            .num_seconds();
+        if remaining <= 0 {
+            return None;
+        }
+
+        let preferred = format!("PT{}S", remaining.max(1));
+        let session_minutes = ((remaining + 59) / 60).clamp(5, 240);
+        let session = format!("PT{session_minutes}M");
+        Some((preferred, session))
+    }
+
+    fn expire_presence_calendar_override_if_due(&mut self) {
+        let expired = self
+            .presence_calendar_override
+            .as_ref()
+            .is_some_and(|state| chrono::Utc::now() >= state.until);
+        if !expired {
+            return;
+        }
+
+        let applied = self
+            .presence_calendar_override
+            .take()
+            .is_some_and(|state| state.applied);
+        if applied {
+            self.status = "calendar override ended; returning to automatic presence…".into();
+            self.clear_presence();
+        } else {
+            self.status = "calendar override ended".into();
+        }
     }
 
     fn refresh_calendar_reminders_if_due(&mut self) {
@@ -6697,6 +6864,7 @@ impl App {
                     }
                     self.notice_until = None;
                 }
+                self.expire_presence_calendar_override_if_due();
                 self.refresh_presence_activity();
                 self.pump_presence_session_write();
                 self.expire_ntfy_snooze_if_due();
@@ -7883,10 +8051,8 @@ impl App {
         priority: NotificationPriority,
     ) {
         if self.session.config.notifications {
-            let app_name = crate::notify::desktop_app_name(
-                category,
-                self.session.config.notify_split_apps,
-            );
+            let app_name =
+                crate::notify::desktop_app_name(category, self.session.config.notify_split_apps);
             crate::notify::send(&title, &body, priority, app_name);
         }
 
@@ -8346,6 +8512,7 @@ impl App {
         self.presence_sel = 0;
         self.last_mouse_click = None;
         self.overlay = Some(Overlay::Presence);
+        self.refresh_presence_calendar_context();
     }
 
     fn open_ntfy_snooze_overlay(&mut self) {
@@ -8368,6 +8535,35 @@ impl App {
         }
         self.status = format!("setting presence to {}…", opt.label);
         self.set_presence(opt);
+    }
+
+    fn toggle_presence_calendar_override(&mut self) {
+        if let Some(previous) = self.presence_calendar_override.take() {
+            if previous.applied {
+                self.status =
+                    "calendar presence override cancelled; returning to automatic presence…".into();
+                self.clear_presence();
+            } else {
+                self.status = "calendar presence override cancelled".into();
+            }
+            return;
+        }
+
+        let Some(current) = self.current_presence_calendar_override() else {
+            self.status = "no current scheduled calendar event to override (refreshing…)".into();
+            self.refresh_presence_calendar_context();
+            return;
+        };
+
+        let until = current
+            .until
+            .with_timezone(&chrono::Local)
+            .format("%H:%M")
+            .to_string();
+        let subject = current.subject.clone();
+        self.presence_calendar_override = Some(current);
+        self.status =
+            format!("calendar override armed until {until} · {subject}; choose a presence");
     }
 
     fn apply_ntfy_snooze_selection(&mut self, sel: usize) {
@@ -8462,7 +8658,7 @@ impl App {
             if let Some(delta) = mouse_wheel_delta(mouse.kind) {
                 self.last_mouse_click = None;
                 if matches!(self.overlay.as_ref(), Some(Overlay::Presence)) {
-                    self.presence_sel = step(self.presence_sel, delta, PRESENCE_OPTIONS.len());
+                    self.presence_sel = step(self.presence_sel, delta, PRESENCE_PICKER_LEN);
                 } else if let Some(Overlay::NtfySnooze { sel }) = self.overlay.as_ref() {
                     let next = step(*sel, delta, NTFY_SNOOZE_HOURS.len() + 1);
                     self.overlay = Some(Overlay::NtfySnooze { sel: next });
@@ -8476,12 +8672,16 @@ impl App {
                     Some(crate::ui::MouseTarget::PresenceOption(index))
                         if matches!(self.overlay.as_ref(), Some(Overlay::Presence)) =>
                     {
-                        if index < PRESENCE_OPTIONS.len() {
+                        if index < PRESENCE_PICKER_LEN {
                             self.presence_sel = index;
                             let double_click = self.mouse_left_click_is_double(Some(
                                 crate::ui::MouseTarget::PresenceOption(index),
                             ));
-                            if double_click {
+                            if index == PRESENCE_OVERRIDE_ROW {
+                                if !double_click {
+                                    self.toggle_presence_calendar_override();
+                                }
+                            } else if double_click {
                                 self.overlay = None;
                                 self.apply_presence_option(index);
                             }
@@ -10487,8 +10687,7 @@ impl App {
                             self.out_of_office_scroll.saturating_add(1).min(max);
                     }
                     KeyCode::PageUp => {
-                        self.out_of_office_scroll =
-                            self.out_of_office_scroll.saturating_sub(10);
+                        self.out_of_office_scroll = self.out_of_office_scroll.saturating_sub(10);
                     }
                     KeyCode::PageDown => {
                         self.out_of_office_scroll =
@@ -10841,6 +11040,18 @@ impl App {
                     let idx = (c as u8 - b'1') as usize;
                     self.presence_sel = idx.min(PRESENCE_OPTIONS.len().saturating_sub(1));
                     self.apply_presence_option(idx);
+                }
+                KeyCode::Enter => {
+                    if self.presence_sel == PRESENCE_OVERRIDE_ROW {
+                        self.toggle_presence_calendar_override();
+                        self.overlay = Some(Overlay::Presence);
+                    } else {
+                        self.apply_presence_option(self.presence_sel);
+                    }
+                }
+                KeyCode::Char('o') => {
+                    self.toggle_presence_calendar_override();
+                    self.overlay = Some(Overlay::Presence);
                 }
                 KeyCode::Char('m') => {
                     if !self.session.config.can_write_presence() {

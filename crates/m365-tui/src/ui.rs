@@ -745,7 +745,7 @@ fn context_hints(app: &App) -> &'static str {
             Overlay::ConfirmReplacePin { .. } => "y replace current pin · any other key cancel",
             Overlay::ConfirmDelete { .. } => "y delete · any other key cancel",
             Overlay::ConfirmAutomationPeer { .. } => "y add automation peer · any other key cancel",
-            Overlay::Presence => "wheel choose · double-click set · 1-6 set · m message · c clear · a auto · Esc close",
+            Overlay::Presence => "wheel choose · Enter/double-click apply · 1-6 set · o override · m message · c clear · a auto · Esc close",
             Overlay::PresenceMessage(_) => "Enter set · Esc cancel",
             Overlay::OutOfOffice(_) => "s set/edit · c clear · w web · Esc close",
             Overlay::OutOfOfficeEdit(_) => "Tab next · ←/→ audience · PgUp/PgDn scroll · Enter save · Space types normally",
@@ -4015,12 +4015,12 @@ fn render_overlay(f: &mut Frame, app: &App, overlay: &Overlay) {
                 .map(|message| truncate(message, 48))
                 .unwrap_or_else(|| "(none)".to_string());
 
-            let option_count = crate::app::PRESENCE_OPTIONS.len();
+            let picker_count = crate::app::PRESENCE_PICKER_LEN;
             let rows = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
                     Constraint::Length(3),
-                    Constraint::Length(option_count as u16),
+                    Constraint::Length(picker_count as u16),
                     Constraint::Min(1),
                 ])
                 .split(inner);
@@ -4034,11 +4034,14 @@ Status message: {status_message}
                 rows[0],
             );
 
-            let items: Vec<ListItem> = crate::app::PRESENCE_OPTIONS
+            let mut items: Vec<ListItem> = crate::app::PRESENCE_OPTIONS
                 .iter()
                 .enumerate()
                 .map(|(i, opt)| {
-                    let label = if i == 0 && app.session.config.presence_primary {
+                    let label = if i == 0
+                        && app.session.config.presence_primary
+                        && app.presence_calendar_override.is_none()
+                    {
                         "Available (automatic)"
                     } else {
                         opt.label
@@ -4046,8 +4049,20 @@ Status message: {status_message}
                     ListItem::new(format!("{}  {label}", i + 1))
                 })
                 .collect();
+            let override_label = match app.presence_calendar_override.as_ref() {
+                Some(state) => {
+                    let until = state.until.with_timezone(&chrono::Local).format("%H:%M");
+                    format!(
+                        "[x] Override until {until} · {}",
+                        truncate(&state.subject, 28)
+                    )
+                }
+                None => "[ ] Override (until current event ends)".to_string(),
+            };
+            items.push(ListItem::new(override_label));
+
             let mut state = ListState::default();
-            state.select(Some(app.presence_sel.min(option_count.saturating_sub(1))));
+            state.select(Some(app.presence_sel.min(picker_count.saturating_sub(1))));
             f.render_stateful_widget(
                 List::new(items)
                     .highlight_style(
@@ -4064,11 +4079,12 @@ Status message: {status_message}
                 MouseList::PresenceOptions,
                 rows[1],
                 state.offset(),
-                option_count,
+                picker_count,
             );
 
             let mut actions = String::from(
                 "
+o  Toggle calendar override
 m  Set/edit status message
 c  Clear status message
 a  Automatic (clear manual presence)

@@ -7,8 +7,6 @@ use serde_json::json;
 use crate::graph::GraphClient;
 use crate::models::{Person, Presence, User};
 
-
-
 pub async fn me(graph: &GraphClient) -> Result<User> {
     graph
         .get_json("me?$select=id,displayName,mail,userPrincipalName,jobTitle")
@@ -27,12 +25,18 @@ pub async fn set_preferred_presence(
     graph: &GraphClient,
     availability: &str,
     activity: &str,
+    expiration: Option<&str>,
 ) -> Result<()> {
+    let mut payload = json!({
+        "availability": availability,
+        "activity": activity,
+    });
+    if let Some(expiration) = expiration {
+        payload["expirationDuration"] = json!(expiration);
+    }
+
     graph
-        .post_action(
-            "me/presence/setUserPreferredPresence",
-            &json!({ "availability": availability, "activity": activity }),
-        )
+        .post_action("me/presence/setUserPreferredPresence", &payload)
         .await
 }
 
@@ -107,7 +111,6 @@ pub async fn clear_status_message(graph: &GraphClient, user_id: &str) -> Result<
     set_status_message(graph, user_id, "").await
 }
 
-
 /// Relevant people for the signed-in user, optionally filtered by a search term
 /// (matches name or email).
 pub async fn relevant_people(graph: &GraphClient, search: Option<&str>) -> Result<Vec<Person>> {
@@ -173,7 +176,6 @@ fn exact_profile_match_index(
         Some(first)
     }
 }
-
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -263,10 +265,7 @@ fn directory_user_into_person(user: DirectoryUserProfile) -> Result<Person> {
 ///
 /// Unlike `/me/people`, `/users/{id}` is deterministic: the Teams member GUID
 /// identifies the directory user exactly.
-pub async fn directory_profile_for_contact(
-    graph: &GraphClient,
-    user_id: &str,
-) -> Result<Person> {
+pub async fn directory_profile_for_contact(graph: &GraphClient, user_id: &str) -> Result<Person> {
     let path = format!(
         "users/{user_id}?$select=id,displayName,givenName,surname,jobTitle,department,officeLocation,companyName,mail,userPrincipalName,businessPhones,mobilePhone"
     );
@@ -333,9 +332,7 @@ pub async fn user_id_for_email(graph: &GraphClient, email: &str) -> Result<Optio
 /// Used as a fallback for federated contacts when the batch endpoint omits
 /// a cross-tenant user even though direct presence lookup is allowed.
 pub async fn presence(graph: &GraphClient, user_id: &str) -> Result<Presence> {
-    graph
-        .get_json(&format!("users/{user_id}/presence"))
-        .await
+    graph.get_json(&format!("users/{user_id}/presence")).await
 }
 
 /// Presence for a set of user ids (Teams status dots).
@@ -368,7 +365,6 @@ mod contact_profile_tests {
         .expect("valid person fixture")
     }
 
-
     #[test]
     fn directory_user_maps_profile_and_phones() {
         let directory: DirectoryUserProfile = serde_json::from_value(serde_json::json!({
@@ -387,7 +383,8 @@ mod contact_profile_tests {
         }))
         .expect("valid directory user fixture");
 
-        let person = directory_user_into_person(directory).expect("directory profile maps to person");
+        let person =
+            directory_user_into_person(directory).expect("directory profile maps to person");
 
         assert_eq!(person.job_title.as_deref(), Some("Engineer"));
         assert_eq!(person.department.as_deref(), Some("Development"));
