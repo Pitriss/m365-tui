@@ -15,6 +15,14 @@ pub async fn list_folders(graph: &GraphClient) -> Result<Vec<MailFolder>> {
         .await
 }
 
+/// Resolve one Outlook well-known folder name to its actual mailbox folder.
+pub async fn get_well_known_folder(graph: &GraphClient, name: &str) -> Result<MailFolder> {
+    let url = format!(
+        "me/mailFolders/{name}?$select=id,displayName,unreadItemCount,childFolderCount,totalItemCount"
+    );
+    graph.get_json(&url).await
+}
+
 /// Return the direct child folders of `folder_id`.
 ///
 /// Microsoft Graph exposes child folders as a separate collection. The TUI
@@ -57,15 +65,26 @@ pub async fn get_message(graph: &GraphClient, id: &str) -> Result<MailMessage> {
 }
 
 /// Incremental sync of a folder. Pass `None` for the first call, then feed back
-/// the returned `delta_link` on each subsequent poll.
+/// the returned `delta_link` on each subsequent poll. `initial_since` bounds only
+/// the first round to the already-loaded message window.
 pub async fn delta_messages(
     graph: &GraphClient,
     folder_id: &str,
     delta_link: Option<&str>,
+    initial_since: Option<&str>,
 ) -> Result<DeltaPage<MailMessage>> {
     let path = match delta_link {
         Some(link) => link.to_string(),
-        None => format!("me/mailFolders/{folder_id}/messages/delta?$select=id,subject,bodyPreview,from,receivedDateTime,isRead,categories"),
+        None => {
+            let mut path = format!(
+                "me/mailFolders/{folder_id}/messages/delta?$select=id,subject,bodyPreview,from,toRecipients,receivedDateTime,isRead,hasAttachments,categories,webLink"
+            );
+            if let Some(since) = initial_since {
+                path.push_str("&$filter=receivedDateTime%20ge%20");
+                path.push_str(since);
+            }
+            path
+        }
     };
     graph.delta(&path).await
 }

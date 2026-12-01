@@ -78,6 +78,12 @@ pub struct OutlookCategory {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct RemovedResource {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MailMessage {
     pub id: String,
@@ -99,6 +105,9 @@ pub struct MailMessage {
     pub categories: Vec<String>,
     #[serde(default)]
     pub web_link: Option<String>,
+    /// Present on delta-query tombstones for deleted or moved messages.
+    #[serde(rename = "@removed", default)]
+    pub removed: Option<RemovedResource>,
     /// Populated only when a single message is fetched with `$select=body`.
     #[serde(default)]
     pub body: Option<ItemBody>,

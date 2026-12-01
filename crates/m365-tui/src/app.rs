@@ -42,11 +42,28 @@ pub enum AppMessage {
     Status(String),
     Error(String),
     Whoami(User),
-    Folders(Vec<MailFolder>),
+    Folders {
+        items: Vec<MailFolder>,
+        well_known_ids: std::collections::HashMap<String, String>,
+        order_warning: Option<String>,
+    },
     Messages {
+        folder_id: Option<String>,
         items: Vec<MailMessage>,
         next: Option<String>,
         mode: ListUpdate,
+    },
+    OutlookDelta {
+        folder_id: String,
+        generation: u64,
+        since_ms: i64,
+        items: Vec<MailMessage>,
+        delta_link: Option<String>,
+    },
+    OutlookDeltaFailed {
+        folder_id: String,
+        generation: u64,
+        error: String,
     },
     MessageBody(MailMessage),
     AutoMarkReadDue {
@@ -824,6 +841,8 @@ pub struct ContactProfileState {
 #[derive(Default)]
 pub struct OutlookState {
     pub folders: Vec<MailFolder>,
+    pub folder_well_known_ids: std::collections::HashMap<String, String>,
+    pub folder_order_warning: Option<String>,
     pub folder_sel: usize,
     pub messages: Vec<MailMessage>,
     pub msg_sel: usize,
@@ -838,6 +857,18 @@ pub struct OutlookState {
     pub messages_next: Option<String>,
     /// Guards against firing multiple "load more" requests at once.
     pub loading_more: bool,
+    /// Folder whose normal message list is currently displayed. None while search results are shown.
+    pub messages_folder_id: Option<String>,
+    /// Delta token for the currently loaded window of `messages_folder_id`.
+    pub messages_delta_link: Option<String>,
+    /// Oldest receivedDateTime covered by the current delta token.
+    pub messages_delta_since_ms: Option<i64>,
+    /// Serializes delta refreshes for the current folder/window.
+    pub messages_delta_pending: bool,
+    /// Invalidates late delta replies after folder/window changes.
+    pub messages_delta_generation: u64,
+    /// Search results are not tied to one folder and must not be delta-synchronized.
+    pub search_active: bool,
     pub reading: Option<MailMessage>,
     /// Cached styled body of the open message (HTML parsed once, not per frame).
     pub reading_body: Option<Text<'static>>,
@@ -2828,6 +2859,155 @@ fn mouse_wheel_delta(kind: MouseEventKind) -> Option<i32> {
     }
 }
 
+const OUTLOOK_WELL_KNOWN_FOLDERS: &[&str] = &[
+    "archive",
+    "clutter",
+    "conflicts",
+    "conversationhistory",
+    "deleteditems",
+    "drafts",
+    "inbox",
+    "junkemail",
+    "localfailures",
+    "msgfolderroot",
+    "outbox",
+    "recoverableitemsdeletions",
+    "scheduled",
+    "searchfolders",
+    "sentitems",
+    "serverfailures",
+    "syncissues",
+];
+
+fn outlook_well_known_folder(spec: &str) -> Option<&'static str> {
+    OUTLOOK_WELL_KNOWN_FOLDERS
+        .iter()
+        .copied()
+        .find(|candidate| candidate.eq_ignore_ascii_case(spec))
+}
+
+async fn resolve_outlook_folder_ids(
+    graph: &m365_core::GraphClient,
+    roots: &[MailFolder],
+    specs: &[String],
+    variable: &str,
+    well_known_ids: &mut std::collections::HashMap<String, String>,
+) -> (Vec<String>, Vec<String>) {
+    let mut ids = Vec::with_capacity(specs.len());
+    let mut warnings = Vec::new();
+
+    for spec in specs {
+        let id = if let Some(well_known) = outlook_well_known_folder(spec) {
+            let folder_id = if let Some(cached) = well_known_ids.get(well_known) {
+                cached.clone()
+            } else {
+                match mail::get_well_known_folder(graph, well_known).await {
+                    Ok(folder) => {
+                        well_known_ids.insert(well_known.to_string(), folder.id.clone());
+                        folder.id
+                    }
+                    Err(error) => {
+                        warnings.push(format!(
+                            "{variable}: ignored {spec:?}: cannot resolve well-known folder ({error})"
+                        ));
+                        continue;
+                    }
+                }
+            };
+
+            if !roots
+                .iter()
+                .any(|root| root.id.as_str() == folder_id.as_str())
+            {
+                warnings.push(format!(
+                    "{variable}: ignored {spec:?}: folder is not visible at mailbox root"
+                ));
+                continue;
+            }
+            folder_id
+        } else {
+            let name = spec.strip_prefix("name:").unwrap_or(spec.as_str()).trim();
+            if name.is_empty() {
+                warnings.push(format!("{variable}: ignored {spec:?}: empty folder name"));
+                continue;
+            }
+
+            let mut matches = roots
+                .iter()
+                .filter(|root| root.display_name.as_deref() == Some(name));
+            let Some(folder) = matches.next() else {
+                warnings.push(format!(
+                    "{variable}: ignored {spec:?}: root folder was not found"
+                ));
+                continue;
+            };
+            if matches.next().is_some() {
+                warnings.push(format!(
+                    "{variable}: ignored {spec:?}: folder name is ambiguous"
+                ));
+                continue;
+            }
+            folder.id.clone()
+        };
+
+        if ids.iter().any(|existing| existing == &id) {
+            warnings.push(format!(
+                "{variable}: ignored duplicate selector {spec:?}"
+            ));
+            continue;
+        }
+        ids.push(id);
+    }
+
+    (ids, warnings)
+}
+
+fn reorder_outlook_root_folders(
+    mut roots: Vec<MailFolder>,
+    top_ids: &[String],
+    bottom_ids: &[String],
+) -> (Vec<MailFolder>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut ordered = Vec::with_capacity(roots.len());
+
+    for id in top_ids {
+        if let Some(index) = roots
+            .iter()
+            .position(|root| root.id.as_str() == id.as_str())
+        {
+            ordered.push(roots.remove(index));
+        } else {
+            warnings.push(format!(
+                "M365_OUTLOOK_FOLDERS_TOP: ignored folder id {id:?}: no longer visible"
+            ));
+        }
+    }
+
+    let mut bottom = Vec::with_capacity(bottom_ids.len());
+    for id in bottom_ids {
+        if top_ids.contains(id) {
+            warnings.push(format!(
+                "M365_OUTLOOK_FOLDERS_BOTTOM: ignored folder id {id:?}: already pinned to top"
+            ));
+            continue;
+        }
+        if let Some(index) = roots
+            .iter()
+            .position(|root| root.id.as_str() == id.as_str())
+        {
+            bottom.push(roots.remove(index));
+        } else {
+            warnings.push(format!(
+                "M365_OUTLOOK_FOLDERS_BOTTOM: ignored folder id {id:?}: no longer visible"
+            ));
+        }
+    }
+
+    ordered.extend(roots);
+    ordered.extend(bottom);
+    (ordered, warnings)
+}
+
 impl App {
     pub fn new(session: Session, tx: mpsc::Sender<AppMessage>) -> Self {
         let mut ui_state = load_ui_state(session.config.cache_dir.as_deref());
@@ -3964,8 +4144,36 @@ impl App {
 
     fn load_folders(&self) {
         let s = self.session.clone();
+        let mut well_known_ids = self.outlook.folder_well_known_ids.clone();
         self.spawn(async move {
-            let roots = mail::list_folders(&s.graph).await?;
+            let mut roots = mail::list_folders(&s.graph).await?;
+            let mut order_warnings = Vec::new();
+            if !s.config.outlook_folders_top.is_empty()
+                || !s.config.outlook_folders_bottom.is_empty()
+            {
+                let (top_ids, mut warnings) = resolve_outlook_folder_ids(
+                    &s.graph,
+                    &roots,
+                    &s.config.outlook_folders_top,
+                    "M365_OUTLOOK_FOLDERS_TOP",
+                    &mut well_known_ids,
+                )
+                .await;
+                order_warnings.append(&mut warnings);
+                let (bottom_ids, mut warnings) = resolve_outlook_folder_ids(
+                    &s.graph,
+                    &roots,
+                    &s.config.outlook_folders_bottom,
+                    "M365_OUTLOOK_FOLDERS_BOTTOM",
+                    &mut well_known_ids,
+                )
+                .await;
+                order_warnings.append(&mut warnings);
+                let (ordered_roots, mut warnings) =
+                    reorder_outlook_root_folders(roots, &top_ids, &bottom_ids);
+                roots = ordered_roots;
+                order_warnings.append(&mut warnings);
+            }
             let mut folders = Vec::new();
 
             // Depth-first traversal. Each stack entry carries the continuation
@@ -4012,15 +4220,43 @@ impl App {
                 }
             }
 
-            Ok(AppMessage::Folders(folders))
+            let order_warning =
+                (!order_warnings.is_empty()).then(|| order_warnings.join("; "));
+            Ok(AppMessage::Folders {
+                items: folders,
+                well_known_ids,
+                order_warning,
+            })
         });
     }
 
-    fn load_messages(&self, folder_id: String, mode: ListUpdate) {
+    fn reset_outlook_delta(&mut self, folder_id: Option<String>) {
+        self.outlook.messages_folder_id = folder_id;
+        self.outlook.messages_delta_link = None;
+        self.outlook.messages_delta_since_ms = None;
+        self.outlook.messages_delta_pending = false;
+        self.outlook.messages_delta_generation =
+            self.outlook.messages_delta_generation.wrapping_add(1);
+    }
+
+    fn load_messages(&mut self, folder_id: String, mode: ListUpdate) {
+        if mode == ListUpdate::Replace {
+            self.outlook.search_active = false;
+            if self.outlook.messages_folder_id.as_deref() != Some(folder_id.as_str()) {
+                self.reset_outlook_delta(Some(folder_id.clone()));
+            }
+        }
+
+        let response_folder_id = folder_id.clone();
         let s = self.session.clone();
         self.spawn(async move {
             let (items, next) = mail::list_messages(&s.graph, &folder_id, PAGE_SIZE).await?;
-            Ok(AppMessage::Messages { items, next, mode })
+            Ok(AppMessage::Messages {
+                folder_id: Some(response_folder_id),
+                items,
+                next,
+                mode,
+            })
         });
     }
 
@@ -4033,15 +4269,79 @@ impl App {
         };
         self.outlook.loading_more = true;
         self.status = "loading more…".into();
+        let folder_id = self.outlook.messages_folder_id.clone();
         let s = self.session.clone();
         self.spawn(async move {
             let (items, next) = mail::list_messages_more(&s.graph, &next_link).await?;
             Ok(AppMessage::Messages {
+                folder_id,
                 items,
                 next,
                 mode: ListUpdate::Append,
             })
         });
+    }
+
+    fn sync_outlook_messages_delta(&mut self) -> bool {
+        if self.outlook.search_active || self.outlook.messages.is_empty() {
+            return self.outlook.search_active;
+        }
+
+        let Some(folder_id) = self.outlook.messages_folder_id.clone() else {
+            return false;
+        };
+        let Some((oldest_ms, oldest_rfc3339)) =
+            outlook_oldest_loaded_received(&self.outlook.messages)
+        else {
+            return false;
+        };
+
+        if self
+            .outlook
+            .messages_delta_since_ms
+            .is_none_or(|tracked| oldest_ms < tracked)
+        {
+            self.outlook.messages_delta_since_ms = Some(oldest_ms);
+            self.outlook.messages_delta_link = None;
+            self.outlook.messages_delta_pending = false;
+            self.outlook.messages_delta_generation =
+                self.outlook.messages_delta_generation.wrapping_add(1);
+        }
+
+        if self.outlook.messages_delta_pending {
+            return true;
+        }
+
+        let generation = self.outlook.messages_delta_generation;
+        let delta_link = self.outlook.messages_delta_link.clone();
+        let initial_since = delta_link.is_none().then_some(oldest_rfc3339);
+        self.outlook.messages_delta_pending = true;
+
+        let s = self.session.clone();
+        self.spawn(async move {
+            match mail::delta_messages(
+                &s.graph,
+                &folder_id,
+                delta_link.as_deref(),
+                initial_since.as_deref(),
+            )
+            .await
+            {
+                Ok(page) => Ok(AppMessage::OutlookDelta {
+                    folder_id,
+                    generation,
+                    since_ms: oldest_ms,
+                    items: page.items,
+                    delta_link: page.delta_link,
+                }),
+                Err(error) => Ok(AppMessage::OutlookDeltaFailed {
+                    folder_id,
+                    generation,
+                    error: format!("{error:#}"),
+                }),
+            }
+        });
+        true
     }
 
     fn load_outlook_master_categories(&self) {
@@ -6624,12 +6924,29 @@ impl App {
                     self.load_contact_presences(&chats);
                 }
             }
-            AppMessage::Folders(f) => {
+            AppMessage::Folders {
+                items: f,
+                well_known_ids,
+                order_warning,
+            } => {
                 // Folder loading is part of every network poll, so any successful
                 // result proves Graph is responsive and resets poll health/backoff.
                 self.mark_poll_success();
                 let first_load = self.outlook.folders.is_empty();
                 self.outlook.folders = f;
+                self.outlook.folder_well_known_ids = well_known_ids;
+                if order_warning.as_deref() != self.outlook.folder_order_warning.as_deref() {
+                    if let Some(warning) = order_warning.as_deref() {
+                        tracing::warn!("Outlook folder order: {warning}");
+                        let count = warning.split("; ").count();
+                        self.status = if count == 1 {
+                            "Outlook folder order: invalid entry ignored".into()
+                        } else {
+                            format!("Outlook folder order: {count} invalid entries ignored")
+                        };
+                    }
+                    self.outlook.folder_order_warning = order_warning;
+                }
                 if first_load {
                     // Prefer Inbox as the initial selection, then load it.
                     if let Some(i) = self
@@ -6640,8 +6957,13 @@ impl App {
                     {
                         self.outlook.folder_sel = i;
                     }
-                    if let Some(f) = self.outlook.folders.get(self.outlook.folder_sel) {
-                        self.load_messages(f.id.clone(), ListUpdate::Replace);
+                    if let Some(folder_id) = self
+                        .outlook
+                        .folders
+                        .get(self.outlook.folder_sel)
+                        .map(|folder| folder.id.clone())
+                    {
+                        self.load_messages(folder_id, ListUpdate::Replace);
                     }
                 } else {
                     // Refresh (poll): keep the user's selection, just clamp it.
@@ -6651,7 +6973,20 @@ impl App {
                         .min(self.outlook.folders.len().saturating_sub(1));
                 }
             }
-            AppMessage::Messages { items, next, mode } => {
+            AppMessage::Messages {
+                folder_id,
+                items,
+                next,
+                mode,
+            } => {
+                if let Some(source_folder) = folder_id.as_deref() {
+                    if self.outlook.messages_folder_id.as_deref() != Some(source_folder) {
+                        return;
+                    }
+                } else if !self.outlook.search_active {
+                    return;
+                }
+
                 self.outlook.loading_more = false;
                 let selected_id = self
                     .outlook
@@ -6665,7 +7000,15 @@ impl App {
                         self.outlook.messages_next = next;
                     }
                     ListUpdate::Append => {
-                        self.outlook.messages.extend(items);
+                        let known: std::collections::HashSet<String> = self
+                            .outlook
+                            .messages
+                            .iter()
+                            .map(|message| message.id.clone())
+                            .collect();
+                        self.outlook
+                            .messages
+                            .extend(items.into_iter().filter(|message| !known.contains(&message.id)));
                         self.outlook.messages_next = next;
                         self.status = if self.outlook.messages_next.is_some() {
                             format!("{} loaded (more available)", self.outlook.messages.len())
@@ -6688,6 +7031,69 @@ impl App {
                     .unwrap_or(self.outlook.msg_sel)
                     .min(self.outlook.messages.len().saturating_sub(1));
                 self.ensure_outlook_filter_selection();
+                if matches!(mode, ListUpdate::Replace | ListUpdate::Append)
+                    && !self.outlook.search_active
+                {
+                    self.sync_outlook_messages_delta();
+                }
+            }
+            AppMessage::OutlookDelta {
+                folder_id,
+                generation,
+                since_ms,
+                items,
+                delta_link,
+            } => {
+                if self.outlook.messages_folder_id.as_deref() != Some(folder_id.as_str())
+                    || self.outlook.messages_delta_generation != generation
+                {
+                    return;
+                }
+
+                self.outlook.messages_delta_pending = false;
+                self.outlook.messages_delta_since_ms = Some(since_ms);
+                self.outlook.messages_delta_link = delta_link;
+
+                let selected_id = self
+                    .outlook
+                    .messages
+                    .get(self.outlook.msg_sel)
+                    .map(|message| message.id.clone());
+                let existing = std::mem::take(&mut self.outlook.messages);
+                self.outlook.messages = merge_outlook_delta(existing, items);
+                self.outlook.msg_sel = selected_id
+                    .and_then(|id| self.outlook.messages.iter().position(|message| message.id == id))
+                    .unwrap_or(self.outlook.msg_sel)
+                    .min(self.outlook.messages.len().saturating_sub(1));
+
+                if let Some(reading) = self.outlook.reading.as_mut() {
+                    if let Some(current) = self
+                        .outlook
+                        .messages
+                        .iter()
+                        .find(|message| message.id == reading.id)
+                    {
+                        reading.categories = current.categories.clone();
+                        reading.is_read = current.is_read;
+                        reading.has_attachments = current.has_attachments;
+                    }
+                }
+                self.ensure_outlook_filter_selection();
+            }
+            AppMessage::OutlookDeltaFailed {
+                folder_id,
+                generation,
+                error,
+            } => {
+                if self.outlook.messages_folder_id.as_deref() != Some(folder_id.as_str())
+                    || self.outlook.messages_delta_generation != generation
+                {
+                    return;
+                }
+                self.outlook.messages_delta_pending = false;
+                self.outlook.messages_delta_link = None;
+                tracing::warn!("Outlook message delta failed for {folder_id}: {error}");
+                self.load_messages(folder_id, ListUpdate::Merge);
             }
             AppMessage::MessageBody(m) => {
                 self.cancel_read_timer();
@@ -8128,10 +8534,18 @@ impl App {
         }
         self.refresh_ntfy_work_plan();
         self.peek_inbox();
-        // Mail: refresh folder unread counts + the open folder's messages.
+        // Mail: refresh folder unread counts. The open folder uses a bounded
+        // delta window so updates to already-loaded older messages are not lost.
         self.load_folders();
-        if let Some(f) = self.outlook.folders.get(self.outlook.folder_sel) {
-            self.load_messages(f.id.clone(), ListUpdate::Merge);
+        if !self.outlook.search_active && !self.sync_outlook_messages_delta() {
+            if let Some(folder_id) = self
+                .outlook
+                .folders
+                .get(self.outlook.folder_sel)
+                .map(|folder| folder.id.clone())
+            {
+                self.load_messages(folder_id, ListUpdate::Merge);
+            }
         }
         // Teams: refresh the chat list. An accelerated open chat is already
         // covered by the hot scheduler, so do not add a duplicate message GET
@@ -8155,10 +8569,21 @@ impl App {
     pub fn on_change(&mut self, change: ChangeEvent) {
         match change.kind() {
             ChangeKind::Mail => {
-                self.status = "📬 new mail".into();
+                self.status = if change.change_type.eq_ignore_ascii_case("created") {
+                    "📬 new mail".into()
+                } else {
+                    "📬 mail update".into()
+                };
                 self.peek_inbox();
-                if let Some(f) = self.outlook.folders.get(self.outlook.folder_sel) {
-                    self.load_messages(f.id.clone(), ListUpdate::Merge);
+                if !self.outlook.search_active && !self.sync_outlook_messages_delta() {
+                    if let Some(folder_id) = self
+                        .outlook
+                        .folders
+                        .get(self.outlook.folder_sel)
+                        .map(|folder| folder.id.clone())
+                    {
+                        self.load_messages(folder_id, ListUpdate::Merge);
+                    }
                 }
             }
             ChangeKind::Chat => {
@@ -8377,8 +8802,18 @@ impl App {
     fn refresh_current(&mut self) {
         match self.screen {
             Screen::Outlook => {
-                if let Some(f) = self.outlook.folders.get(self.outlook.folder_sel) {
-                    self.load_messages(f.id.clone(), ListUpdate::Merge);
+                if let Some(folder_id) = self
+                    .outlook
+                    .folders
+                    .get(self.outlook.folder_sel)
+                    .map(|folder| folder.id.clone())
+                {
+                    let mode = if self.outlook.search_active {
+                        ListUpdate::Replace
+                    } else {
+                        ListUpdate::Merge
+                    };
+                    self.load_messages(folder_id, mode);
                 }
             }
             Screen::Teams => match self.teams.mode {
@@ -9654,6 +10089,16 @@ impl App {
                         step(self.calendar.selected, delta, self.calendar.events.len());
                 }
             }
+            Some(crate::ui::MouseTarget::OutlookFolders)
+            | Some(crate::ui::MouseTarget::OutlookFolderRow(_))
+                if self.screen == Screen::Outlook =>
+            {
+                if self.outlook_focus == OutlookFocus::Reading {
+                    self.cancel_read_timer();
+                }
+                self.outlook_focus = OutlookFocus::Folders;
+                self.outlook_move(delta);
+            }
             Some(crate::ui::MouseTarget::OutlookMessages)
             | Some(crate::ui::MouseTarget::OutlookMessageRow(_))
                 if self.screen == Screen::Outlook =>
@@ -10275,9 +10720,14 @@ impl App {
     fn outlook_enter(&mut self) {
         match self.outlook_focus {
             OutlookFocus::Folders => {
-                if let Some(f) = self.outlook.folders.get(self.outlook.folder_sel) {
+                if let Some(folder_id) = self
+                    .outlook
+                    .folders
+                    .get(self.outlook.folder_sel)
+                    .map(|folder| folder.id.clone())
+                {
                     self.outlook.msg_sel = 0;
-                    self.load_messages(f.id.clone(), ListUpdate::Replace);
+                    self.load_messages(folder_id, ListUpdate::Replace);
                     self.outlook_focus = OutlookFocus::Messages;
                 }
             }
@@ -12081,9 +12531,12 @@ impl App {
         let s = self.session.clone();
         self.status = format!("searching \"{query}\"…");
         self.outlook.msg_sel = 0;
+        self.outlook.search_active = true;
+        self.reset_outlook_delta(None);
         self.spawn(async move {
             let results = mail::search(&s.graph, &query, 50).await?;
             Ok(AppMessage::Messages {
+                folder_id: None,
                 items: results,
                 next: None,
                 mode: ListUpdate::Replace,
@@ -12132,6 +12585,55 @@ where
         .into_iter()
         .chain(existing.into_iter().filter(|e| !seen.contains(&key(e))))
         .collect()
+}
+
+fn outlook_oldest_loaded_received(messages: &[MailMessage]) -> Option<(i64, String)> {
+    messages
+        .iter()
+        .filter_map(|message| {
+            let parsed = chrono::DateTime::parse_from_rfc3339(message.received_date_time.as_deref()?)
+                .ok()?
+                .with_timezone(&chrono::Utc);
+            Some((
+                parsed.timestamp_millis(),
+                parsed.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            ))
+        })
+        .min_by_key(|(timestamp, _)| *timestamp)
+}
+
+fn merge_outlook_delta(
+    existing: Vec<MailMessage>,
+    changes: Vec<MailMessage>,
+) -> Vec<MailMessage> {
+    let mut by_id: std::collections::HashMap<String, MailMessage> = existing
+        .into_iter()
+        .map(|message| (message.id.clone(), message))
+        .collect();
+
+    for change in changes {
+        if change.removed.is_some() {
+            by_id.remove(&change.id);
+        } else {
+            by_id.insert(change.id.clone(), change);
+        }
+    }
+
+    let mut merged: Vec<MailMessage> = by_id.into_values().collect();
+    merged.sort_by(|left, right| {
+        let timestamp = |message: &MailMessage| {
+            message
+                .received_date_time
+                .as_deref()
+                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                .map(|value| value.timestamp_millis())
+                .unwrap_or(i64::MIN)
+        };
+        timestamp(right)
+            .cmp(&timestamp(left))
+            .then_with(|| right.id.cmp(&left.id))
+    });
+    merged
 }
 
 /// Flatten rendered lines to plain text for the clipboard.
@@ -13073,10 +13575,11 @@ mod hot_poll_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        calendar_reminder_threshold_minutes, merge_newest_first, mouse_wheel_delta, next_field,
-        ntfy_presence_is_away, parse_recipients, reconcile_authoritative_message_window, step,
+        calendar_reminder_threshold_minutes, merge_newest_first, merge_outlook_delta,
+        mouse_wheel_delta, next_field, ntfy_presence_is_away, outlook_oldest_loaded_received,
+        parse_recipients, reconcile_authoritative_message_window, step,
     };
-    use m365_core::models::ChatMessage;
+    use m365_core::models::{ChatMessage, MailMessage};
 
     #[test]
     fn mouse_wheel_steps_exactly_one_row() {
@@ -13085,6 +13588,41 @@ mod tests {
         assert_eq!(mouse_wheel_delta(MouseEventKind::ScrollUp), Some(-1));
         assert_eq!(mouse_wheel_delta(MouseEventKind::ScrollDown), Some(1));
         assert_eq!(mouse_wheel_delta(MouseEventKind::Moved), None);
+    }
+
+    #[test]
+    fn outlook_root_folder_order_moves_only_configured_roots() {
+        let folder = |id: &str, name: &str| -> m365_core::models::MailFolder {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "displayName": name
+            }))
+            .unwrap()
+        };
+
+        assert_eq!(super::outlook_well_known_folder("INBOX"), Some("inbox"));
+        assert_eq!(super::outlook_well_known_folder("Firma XYZ"), None);
+
+        let roots = vec![
+            folder("archive", "Archive"),
+            folder("inbox", "Inbox"),
+            folder("custom", "Firma XYZ"),
+            folder("sent", "Sent"),
+            folder("drafts", "Drafts"),
+        ];
+        let top = vec!["inbox".into(), "sent".into(), "drafts".into()];
+        let bottom = vec!["archive".into()];
+
+        let (ordered, warnings) = super::reorder_outlook_root_folders(roots, &top, &bottom);
+        let ids: Vec<&str> = ordered.iter().map(|folder| folder.id.as_str()).collect();
+        assert_eq!(ids, vec!["inbox", "sent", "drafts", "custom", "archive"]);
+        assert!(warnings.is_empty());
+
+        let roots = vec![folder("same", "Same")];
+        let same = vec!["same".into()];
+        let (ordered, warnings) = super::reorder_outlook_root_folders(roots, &same, &same);
+        assert_eq!(ordered.len(), 1);
+        assert!(!warnings.is_empty());
     }
 
     #[test]
@@ -13217,6 +13755,40 @@ mod tests {
         let fresh = vec!["e", "d", "c"];
         let merged = merge_newest_first(fresh, existing, |s: &&str| s.to_string());
         assert_eq!(merged, vec!["e", "d", "c", "b", "a"]);
+    }
+
+    #[test]
+    fn outlook_delta_updates_categories_and_removes_messages() {
+        let mail = |id: &str, at: &str, categories: &[&str]| -> MailMessage {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "receivedDateTime": at,
+                "categories": categories
+            }))
+            .unwrap()
+        };
+
+        let existing = vec![
+            mail("new", "2026-12-01T12:00:00Z", &[]),
+            mail("old", "2026-12-01T11:00:00Z", &["Before"]),
+            mail("gone", "2026-12-01T10:00:00Z", &[]),
+        ];
+        let updated = mail("old", "2026-12-01T11:00:00Z", &["After"]);
+        let removed: MailMessage = serde_json::from_value(serde_json::json!({
+            "id": "gone",
+            "@removed": { "reason": "deleted" }
+        }))
+        .unwrap();
+
+        let merged = merge_outlook_delta(existing, vec![updated, removed]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].id, "new");
+        assert_eq!(merged[1].id, "old");
+        assert_eq!(merged[1].categories, vec!["After".to_string()]);
+
+        let (oldest_ms, oldest) = outlook_oldest_loaded_received(&merged).unwrap();
+        assert!(oldest_ms > 0);
+        assert_eq!(oldest, "2026-12-01T11:00:00.000Z");
     }
 
     fn cached_chat_message(id: &str, created: &str, body: &str, deleted: bool) -> ChatMessage {

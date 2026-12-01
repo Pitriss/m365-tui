@@ -326,6 +326,10 @@ pub struct Config {
     /// Display, assign and recolor Outlook master categories.
     /// Off by default; adds delegated MailboxSettings.ReadWrite with default scopes.
     pub outlook_categories: bool,
+    /// Root Outlook folders moved to the top of the folder tree.
+    pub outlook_folders_top: Vec<String>,
+    /// Root Outlook folders moved to the bottom of the folder tree.
+    pub outlook_folders_bottom: Vec<String>,
     /// Optional common root for persistent application cache/state.
     /// M365_CACHE_DIR wins over the deprecated M365_TEAMS_IMAGE_CACHE_DIR.
     /// If neither is set, Teams/UI persistence remains disabled.
@@ -379,6 +383,12 @@ impl Config {
         let directory_profile = env_flag("M365_DIRECTORY_PROFILE");
         let out_of_office = env_flag("M365_OUT_OF_OFFICE");
         let outlook_categories = env_flag("M365_OUTLOOK_CATEGORIES");
+        let outlook_folders_top = parse_outlook_folder_list(
+            std::env::var("M365_OUTLOOK_FOLDERS_TOP").ok().as_deref(),
+        );
+        let outlook_folders_bottom = parse_outlook_folder_list(
+            std::env::var("M365_OUTLOOK_FOLDERS_BOTTOM").ok().as_deref(),
+        );
         let new_cache_dir = std::env::var("M365_CACHE_DIR").ok();
         let deprecated_cache_dir = std::env::var("M365_TEAMS_IMAGE_CACHE_DIR").ok();
         let (cache_dir, cache_dir_source) =
@@ -553,6 +563,8 @@ impl Config {
             directory_profile,
             out_of_office,
             outlook_categories,
+            outlook_folders_top,
+            outlook_folders_bottom,
             cache_dir,
             cache_dir_source,
             cache_max_mb,
@@ -689,6 +701,19 @@ fn parse_teams_automation_peers(raw: Option<&str>) -> std::collections::HashSet<
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
+        .collect()
+}
+
+fn parse_outlook_folder_list(raw: Option<&str>) -> Vec<String> {
+    raw.unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            value
+                .strip_prefix("name:")
+                .map_or_else(|| value.to_string(), |name| format!("name:{}", name.trim()))
+        })
         .collect()
 }
 
@@ -952,6 +977,8 @@ mod tests {
             directory_profile: false,
             out_of_office: false,
             outlook_categories: false,
+            outlook_folders_top: Vec::new(),
+            outlook_folders_bottom: Vec::new(),
             cache_dir: None,
             cache_dir_source: CacheDirSource::None,
             cache_max_mb: 256,
@@ -990,6 +1017,23 @@ mod tests {
         assert!(peers.contains("peer-b"));
         assert!(peers.contains("peer-c"));
         assert!(parse_teams_automation_peers(None).is_empty());
+    }
+
+    #[test]
+    fn parses_outlook_folder_order_lists_without_rejecting_cosmetic_errors() {
+        let folders = parse_outlook_folder_list(Some(
+            " inbox, sentitems, name: Firma XYZ, Odd Folder 2026 ",
+        ));
+        assert_eq!(
+            folders,
+            vec!["inbox", "sentitems", "name:Firma XYZ", "Odd Folder 2026"]
+        );
+
+        assert_eq!(parse_outlook_folder_list(Some("name:")), vec!["name:"]);
+        assert_eq!(
+            parse_outlook_folder_list(Some("inbox,inbox")),
+            vec!["inbox", "inbox"]
+        );
     }
 
     #[test]
