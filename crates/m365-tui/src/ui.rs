@@ -10,8 +10,9 @@ use ratatui_image::{Resize, StatefulImage};
 use m365_core::models::SystemEventClass;
 
 use crate::app::{
-    filter_commands, App, CalendarView, ChatPollTier, Compose, OutlookFocus, Overlay, Screen,
-    TeamsFocus, TeamsMode, NTFY_SNOOZE_HOURS, POLL_SECONDS, POLL_STALE_SECONDS,
+    filter_commands, outlook_color_slot_for_preset, App, CalendarView, ChatPollTier, Compose,
+    OutlookFocus, Overlay, Screen, TeamsFocus, TeamsMode, NTFY_SNOOZE_HOURS, OUTLOOK_COLOR_SLOTS,
+    POLL_SECONDS, POLL_STALE_SECONDS,
 };
 use crate::diagnostics;
 
@@ -99,6 +100,8 @@ pub(crate) enum MouseTarget {
     NtfyOption(usize),
     LinkOption(usize),
     AttachmentOption(usize),
+    OutlookCategoryOption(usize),
+    OutlookColorOption(usize),
     OutlookInlineLink(usize),
     TeamsInlineLink(usize, usize),
     OutlookFolders,
@@ -126,6 +129,8 @@ struct MouseRegions {
     ntfy_rows: Option<ListRows>,
     link_options: Vec<(Rect, usize)>,
     attachment_rows: Option<ListRows>,
+    outlook_category_rows: Option<ListRows>,
+    outlook_color_rows: Option<ListRows>,
     outlook_inline_links: Vec<(Rect, usize)>,
     teams_inline_links: Vec<(Rect, usize, usize)>,
     outlook_tab: Option<Rect>,
@@ -176,6 +181,8 @@ enum MouseList {
     PresenceOptions,
     NtfyOptions,
     Attachments,
+    OutlookCategories,
+    OutlookColors,
 }
 
 static MOUSE_REGIONS: std::sync::OnceLock<std::sync::Mutex<MouseRegions>> =
@@ -313,6 +320,8 @@ fn register_list_rows(target: MouseList, area: Rect, offset: usize, len: usize) 
         MouseList::PresenceOptions => regions.presence_rows = Some(rows),
         MouseList::NtfyOptions => regions.ntfy_rows = Some(rows),
         MouseList::Attachments => regions.attachment_rows = Some(rows),
+        MouseList::OutlookCategories => regions.outlook_category_rows = Some(rows),
+        MouseList::OutlookColors => regions.outlook_color_rows = Some(rows),
     });
 }
 
@@ -346,6 +355,8 @@ fn register_mouse_region(target: MouseTarget, area: Rect) {
         | MouseTarget::PresenceOption(_)
         | MouseTarget::NtfyOption(_)
         | MouseTarget::AttachmentOption(_)
+        | MouseTarget::OutlookCategoryOption(_)
+        | MouseTarget::OutlookColorOption(_)
         | MouseTarget::OutlookFolderRow(_)
         | MouseTarget::OutlookMessageRow(_)
         | MouseTarget::TeamsChatRow(_)
@@ -371,6 +382,18 @@ pub(crate) fn mouse_target_at(column: u16, row: u16) -> Option<MouseTarget> {
             .and_then(|rows| rows.index_at(column, row))
         {
             return Some(MouseTarget::AttachmentOption(index));
+        }
+        if let Some(index) = regions
+            .outlook_category_rows
+            .and_then(|rows| rows.index_at(column, row))
+        {
+            return Some(MouseTarget::OutlookCategoryOption(index));
+        }
+        if let Some(index) = regions
+            .outlook_color_rows
+            .and_then(|rows| rows.index_at(column, row))
+        {
+            return Some(MouseTarget::OutlookColorOption(index));
         }
         if let Some((_, index)) = regions
             .outlook_inline_links
@@ -739,6 +762,8 @@ fn context_hints(app: &App) -> &'static str {
             Overlay::Compose(_) => "Ctrl+S send · Esc cancel",
             Overlay::Links => "double-click open · 1-9 open · y copy · Esc close",
             Overlay::Attachments => "double-click save · 1-9 save · Esc close",
+            Overlay::OutlookCategories { .. } => "wheel/j/k choose · Enter/Space toggle · e color · r refresh · Esc close",
+            Overlay::OutlookCategoryColor { .. } => "wheel/j/k choose · 1-9/Enter set · b back · Esc close",
             Overlay::React { .. } => "hjkl/arrows choose · Enter react · Esc close",
             Overlay::PinnedMessages { .. } => "j/k move · Enter jump · u unpin · Esc close",
             Overlay::ConfirmRename { .. } => "y rename · any other key cancel",
@@ -766,10 +791,10 @@ fn context_hints(app: &App) -> &'static str {
         Screen::Outlook => match app.outlook_focus {
             OutlookFocus::Folders => "j/k move · l open folder",
             OutlookFocus::Messages => {
-                "j/k move · l read · u read/unread · h back · c compose · r reply · / search"
+                "j/k move · l read · C categories · Ctrl+1-9 filter · Ctrl+0 all · u read/unread · h back"
             }
             OutlookFocus::Reading => {
-                "wheel/j/k scroll · u read/unread · h back · o links · A attach · y copy"
+                "wheel/j/k scroll · C categories · Ctrl+1-9 filter · Ctrl+0 all · u read/unread · h back"
             }
         },
         Screen::Teams => match app.teams.focus {
@@ -787,6 +812,21 @@ fn context_hints(app: &App) -> &'static str {
 // ---------------------------------------------------------------------------
 // Outlook
 // ---------------------------------------------------------------------------
+
+fn outlook_slot_color(slot: usize) -> Color {
+    match slot {
+        0 => Color::Red,
+        1 => Color::Rgb(255, 140, 0),
+        2 => Color::Yellow,
+        3 => Color::Green,
+        4 => Color::Blue,
+        5 => Color::Magenta,
+        6 => Color::Gray,
+        7 => Color::Rgb(128, 0, 0),
+        8 => Color::Rgb(0, 0, 128),
+        _ => DIM,
+    }
+}
 
 /// Split the tree decoration encoded by the folder loader from the actual
 /// Outlook folder name. Tree glyphs are rendered separately so they can use
@@ -860,11 +900,13 @@ fn render_outlook(f: &mut Frame, area: Rect, app: &App) {
         app.outlook.folders.len(),
     );
 
-    // Messages
-    let msgs: Vec<ListItem> = app
-        .outlook
-        .messages
+    // Messages. Filtering changes only the displayed row mapping; msg_sel
+    // remains a raw index into outlook.messages so every existing mail action keeps
+    // addressing the real Graph message.
+    let visible_indices = app.outlook_visible_message_indices();
+    let msgs: Vec<ListItem> = visible_indices
         .iter()
+        .filter_map(|raw_index| app.outlook.messages.get(*raw_index))
         .map(|m| {
             let unread = !m.is_read.unwrap_or(true);
             let marker = if unread { "●" } else { " " };
@@ -874,7 +916,18 @@ fn render_outlook(f: &mut Frame, area: Rect, app: &App) {
                 ""
             };
             let subject = m.subject.clone().unwrap_or_else(|| "(no subject)".into());
-            let line = Line::from(vec![
+            let slots = app.outlook_message_color_slots(m);
+            let mut spans = Vec::new();
+            for display_slot in 0..3 {
+                match slots.get(display_slot).copied() {
+                    Some(slot) => spans.push(Span::styled(
+                        " ",
+                        Style::default().bg(outlook_slot_color(slot)),
+                    )),
+                    None => spans.push(Span::raw(" ")),
+                }
+            }
+            spans.extend([
                 Span::styled(format!("{marker} "), Style::default().fg(ACCENT)),
                 Span::styled(
                     truncate(&m.sender_name(), 18),
@@ -891,16 +944,31 @@ fn render_outlook(f: &mut Frame, area: Rect, app: &App) {
                     },
                 ),
             ]);
-            ListItem::new(line)
+            ListItem::new(Line::from(spans))
         })
         .collect();
+    let selected_visible = visible_indices
+        .iter()
+        .position(|raw_index| *raw_index == app.outlook.msg_sel);
     let mut mstate = ListState::default()
         .with_offset(app.outlook_message_list_offset.get())
-        .with_selected(Some(app.outlook.msg_sel));
-    let msg_title = if app.outlook.messages_next.is_some() {
-        format!("Messages ({} · ↓ for more)", app.outlook.messages.len())
+        .with_selected(selected_visible);
+    let count = if let Some(filter) = app.outlook.color_filter {
+        let label = app.outlook_color_filter_label(filter);
+        format!(
+            "{}/{} · ^{} {}",
+            visible_indices.len(),
+            app.outlook.messages.len(),
+            filter + 1,
+            label
+        )
     } else {
-        format!("Messages ({})", app.outlook.messages.len())
+        app.outlook.messages.len().to_string()
+    };
+    let msg_title = if app.outlook.messages_next.is_some() {
+        format!("Messages ({count} · ↓ for more)")
+    } else {
+        format!("Messages ({count})")
     };
     f.render_stateful_widget(
         selectable_list(
@@ -918,7 +986,7 @@ fn render_outlook(f: &mut Frame, area: Rect, app: &App) {
         MouseList::OutlookMessages,
         message_inner,
         mstate.offset(),
-        app.outlook.messages.len(),
+        visible_indices.len(),
     );
 
     // Reading pane — scrollable when focused, like the Teams conversation.
@@ -2700,7 +2768,8 @@ const HELP_TEXT: &str = "\
           j/k or ↑/↓ move · arrows work everywhere hjkl does\n\
  \n\
  Outlook: Enter open · u read/unread · c compose · r reply · a reply-all\n\
-          f forward · / search · g calendar · in the reading pane j/k scroll\n\
+          f forward · / search · g calendar · C categories · Ctrl+1-9 color filter\n\
+          Ctrl+0 clear filter · in the reading pane j/k scroll\n\
  \n\
  Teams:   c chats/channels · x archive/restore · X toggle Stay archived\n\
           g profile on chat · g newest in messages · t react · e edit\n\
@@ -3468,6 +3537,177 @@ fn render_overlay(f: &mut Frame, app: &App, overlay: &Overlay) {
                 .wrap(Wrap { trim: false })
                 .block(popup_block("Delete message")),
                 area,
+            );
+        }
+        Overlay::OutlookCategories { message_id, sel } => {
+            let area = centered(76, 72, f.area());
+            register_overlay_region(area);
+            f.render_widget(Clear, area);
+            let block = popup_block(
+                "Outlook categories — Space/Enter assign · e color · r refresh · Esc close",
+            );
+            let inner = block.inner(area);
+            f.render_widget(block, area);
+
+            let rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(2),
+                    Constraint::Min(1),
+                    Constraint::Length(1),
+                ])
+                .split(inner);
+            let message = app
+                .outlook
+                .messages
+                .iter()
+                .find(|message| message.id == *message_id)
+                .or_else(|| {
+                    app.outlook
+                        .reading
+                        .as_ref()
+                        .filter(|message| message.id == *message_id)
+                });
+            let subject = message
+                .and_then(|message| message.subject.as_deref())
+                .unwrap_or("(no subject)");
+            f.render_widget(
+                Paragraph::new(format!(
+                    "Message: {}\nServer category names are authoritative; m365-tui changes assignments/colors only.",
+                    truncate(subject, rows[0].width.saturating_sub(9) as usize)
+                )),
+                rows[0],
+            );
+
+            let items: Vec<ListItem> = app
+                .outlook
+                .master_categories
+                .iter()
+                .map(|category| {
+                    let checked = message.is_some_and(|message| {
+                        message
+                            .categories
+                            .iter()
+                            .any(|name| name == &category.display_name)
+                    });
+                    let slot = outlook_color_slot_for_preset(&category.color);
+                    let key = slot
+                        .map(|slot| (slot + 1).to_string())
+                        .unwrap_or_else(|| "-".to_string());
+                    let swatch = match slot {
+                        Some(slot) => {
+                            Span::styled(" ", Style::default().bg(outlook_slot_color(slot)))
+                        }
+                        None => Span::styled("·", Style::default().fg(DIM)),
+                    };
+                    ListItem::new(Line::from(vec![
+                        Span::raw(format!("[{}] {key} ", if checked { "x" } else { " " })),
+                        swatch,
+                        Span::raw(" "),
+                        Span::raw(category.display_name.clone()),
+                    ]))
+                })
+                .collect();
+            if items.is_empty() {
+                f.render_widget(
+                    Paragraph::new("No Outlook master categories are defined."),
+                    rows[1],
+                );
+            } else {
+                let mut state = ListState::default();
+                state.select(Some((*sel).min(items.len().saturating_sub(1))));
+                f.render_stateful_widget(
+                    List::new(items)
+                        .highlight_style(
+                            Style::default()
+                                .fg(Color::Black)
+                                .bg(ACCENT)
+                                .add_modifier(Modifier::BOLD),
+                        )
+                        .highlight_symbol("▏"),
+                    rows[1],
+                    &mut state,
+                );
+                register_list_rows(
+                    MouseList::OutlookCategories,
+                    rows[1],
+                    state.offset(),
+                    app.outlook.master_categories.len(),
+                );
+            }
+            let pending = if app.outlook.category_write_pending {
+                "write pending"
+            } else {
+                "click select · double-click assign/remove"
+            };
+            f.render_widget(
+                Paragraph::new(Span::styled(pending, Style::default().fg(DIM))),
+                rows[2],
+            );
+        }
+        Overlay::OutlookCategoryColor {
+            category_sel, sel, ..
+        } => {
+            let area = centered(54, 58, f.area());
+            register_overlay_region(area);
+            f.render_widget(Clear, area);
+            let category_name = app
+                .outlook
+                .master_categories
+                .get(*category_sel)
+                .map(|category| category.display_name.as_str())
+                .unwrap_or("category");
+            let title = format!("Color — {category_name}");
+            let block = popup_block(&title);
+            let inner = block.inner(area);
+            f.render_widget(block, area);
+
+            let rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(1), Constraint::Length(1)])
+                .split(inner);
+            let items: Vec<ListItem> = OUTLOOK_COLOR_SLOTS
+                .iter()
+                .enumerate()
+                .map(|(index, slot)| {
+                    ListItem::new(Line::from(vec![
+                        Span::styled(
+                            format!("{} ", index + 1),
+                            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled("  ", Style::default().bg(outlook_slot_color(index))),
+                        Span::raw(format!("  {}", slot.label)),
+                    ]))
+                })
+                .collect();
+            let mut state = ListState::default();
+            state.select(Some(
+                (*sel).min(OUTLOOK_COLOR_SLOTS.len().saturating_sub(1)),
+            ));
+            f.render_stateful_widget(
+                List::new(items)
+                    .highlight_style(
+                        Style::default()
+                            .fg(Color::Black)
+                            .bg(ACCENT)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                    .highlight_symbol("▏"),
+                rows[0],
+                &mut state,
+            );
+            register_list_rows(
+                MouseList::OutlookColors,
+                rows[0],
+                state.offset(),
+                OUTLOOK_COLOR_SLOTS.len(),
+            );
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    "1-9/Enter set · b back · click select · double-click set",
+                    Style::default().fg(DIM),
+                )),
+                rows[1],
             );
         }
         Overlay::Attachments => {

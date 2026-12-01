@@ -69,6 +69,16 @@ pub struct MailFolder {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OutlookCategory {
+    pub id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub color: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MailMessage {
     pub id: String,
     #[serde(default)]
@@ -85,6 +95,8 @@ pub struct MailMessage {
     pub is_read: Option<bool>,
     #[serde(default)]
     pub has_attachments: Option<bool>,
+    #[serde(default)]
+    pub categories: Vec<String>,
     #[serde(default)]
     pub web_link: Option<String>,
     /// Populated only when a single message is fetched with `$select=body`.

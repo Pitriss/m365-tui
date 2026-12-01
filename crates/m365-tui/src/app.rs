@@ -14,7 +14,7 @@ use m365_core::config::{NtfyMode, TeamsSystemEvents, TEAMS_POLL_BUDGET_MIN_RPS};
 use m365_core::events::{ChangeEvent, ChangeKind};
 use m365_core::models::{
     Attachment, Chat, ChatMessage, Event as CalEvent, IdentitySet, MailFolder, MailMessage,
-    MailboxSettingsSnapshot, Person, Presence, SystemEventClass, Team, User,
+    MailboxSettingsSnapshot, OutlookCategory, Person, Presence, SystemEventClass, Team, User,
 };
 use m365_core::{
     calendar, channels, chats, mail, mailbox, people, teams_presence, work_plan, Session,
@@ -56,6 +56,19 @@ pub enum AppMessage {
     MailRead {
         id: String,
         read: bool,
+    },
+    OutlookCategories(Vec<OutlookCategory>),
+    OutlookMailCategoriesWriteFinished {
+        message_id: String,
+        categories: Vec<String>,
+        status: String,
+        error: Option<String>,
+    },
+    OutlookCategoryColorWriteFinished {
+        category_id: String,
+        color: String,
+        status: String,
+        error: Option<String>,
     },
     Calendar(Vec<CalEvent>),
     CalendarReminders(Vec<CalEvent>),
@@ -382,6 +395,17 @@ pub enum Overlay {
     },
     /// Numbered links in the focused message, to open in a browser.
     Links,
+    /// Assign server-side Outlook categories to the selected message.
+    OutlookCategories {
+        message_id: String,
+        sel: usize,
+    },
+    /// Pick one of m365-tui's fixed color slots for a master category.
+    OutlookCategoryColor {
+        message_id: String,
+        category_sel: usize,
+        sel: usize,
+    },
     /// Attachments of the open mail message, to save to disk.
     Attachments,
 }
@@ -454,6 +478,132 @@ pub const REACTIONS: &[&str] = &[
     "😡",
     "🤬",
 ];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutlookColorSlot {
+    pub label: &'static str,
+    pub preset: &'static str,
+}
+
+/// Fixed Outlook color order. The position is both display priority and the
+/// Ctrl+1..9 filter key. Only the first three matching slots are rendered, but
+/// filtering always considers every matching category on the message.
+pub const OUTLOOK_COLOR_SLOTS: &[OutlookColorSlot] = &[
+    OutlookColorSlot {
+        label: "Red",
+        preset: "preset0",
+    },
+    OutlookColorSlot {
+        label: "Orange",
+        preset: "preset1",
+    },
+    OutlookColorSlot {
+        label: "Yellow",
+        preset: "preset3",
+    },
+    OutlookColorSlot {
+        label: "Green",
+        preset: "preset4",
+    },
+    OutlookColorSlot {
+        label: "Blue",
+        preset: "preset7",
+    },
+    OutlookColorSlot {
+        label: "Purple",
+        preset: "preset8",
+    },
+    OutlookColorSlot {
+        label: "Gray",
+        preset: "preset12",
+    },
+    OutlookColorSlot {
+        label: "DarkRed",
+        preset: "preset15",
+    },
+    OutlookColorSlot {
+        label: "DarkBlue",
+        preset: "preset22",
+    },
+];
+
+pub fn outlook_color_slot_for_preset(preset: &str) -> Option<usize> {
+    OUTLOOK_COLOR_SLOTS
+        .iter()
+        .position(|slot| slot.preset.eq_ignore_ascii_case(preset))
+}
+
+fn normalize_outlook_category_name(name: &str) -> String {
+    name.chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect()
+}
+
+/// Resolve the default Outlook category names only as a fallback for stale
+/// item-level category strings. An exact current master-category name always
+/// wins first. The fallback is accepted only when exactly one current master
+/// category uses that color, so ambiguous same-color categories are never
+/// guessed.
+fn outlook_legacy_color_slot_for_name(name: &str) -> Option<usize> {
+    let normalized = normalize_outlook_category_name(name);
+    let normalized = normalized
+        .strip_suffix("category")
+        .unwrap_or(normalized.as_str());
+
+    match normalized {
+        "red" => Some(0),
+        "orange" => Some(1),
+        "yellow" => Some(2),
+        "green" => Some(3),
+        "blue" => Some(4),
+        "purple" => Some(5),
+        "gray" | "grey" => Some(6),
+        "darkred" => Some(7),
+        "darkblue" => Some(8),
+        _ => None,
+    }
+}
+
+fn outlook_message_category_slot_for_name(
+    name: &str,
+    master_categories: &[OutlookCategory],
+) -> Option<usize> {
+    if let Some(category) = master_categories
+        .iter()
+        .find(|category| category.display_name.eq_ignore_ascii_case(name))
+    {
+        return outlook_color_slot_for_preset(&category.color);
+    }
+
+    let slot = outlook_legacy_color_slot_for_name(name)?;
+    let matching_master_categories = master_categories
+        .iter()
+        .filter(|category| outlook_color_slot_for_preset(&category.color) == Some(slot))
+        .count();
+
+    (matching_master_categories == 1).then_some(slot)
+}
+
+fn outlook_message_color_slots_for(
+    message: &MailMessage,
+    master_categories: &[OutlookCategory],
+) -> Vec<usize> {
+    OUTLOOK_COLOR_SLOTS
+        .iter()
+        .enumerate()
+        .filter_map(|(slot_index, _)| {
+            message
+                .categories
+                .iter()
+                .any(|name| {
+                    outlook_message_category_slot_for_name(name, master_categories)
+                        == Some(slot_index)
+                })
+                .then_some(slot_index)
+        })
+        .collect()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresencePreferenceAction {
@@ -677,6 +827,13 @@ pub struct OutlookState {
     pub folder_sel: usize,
     pub messages: Vec<MailMessage>,
     pub msg_sel: usize,
+    /// Server-side Outlook master categories. displayName is always authoritative.
+    pub master_categories: Vec<OutlookCategory>,
+    pub master_categories_loaded: bool,
+    /// Serialize category/category-color writes so stale snapshots cannot race.
+    pub category_write_pending: bool,
+    /// Fixed color slot selected by Ctrl+1..9; None means show all messages.
+    pub color_filter: Option<usize>,
     /// `@odata.nextLink` for the current folder listing (Some = more to load).
     pub messages_next: Option<String>,
     /// Guards against firing multiple "load more" requests at once.
@@ -2833,6 +2990,11 @@ impl App {
         self.refresh_ntfy_work_plan();
         self.start_primary_presence();
         self.load_folders();
+        if self.session.config.outlook_categories
+            && self.session.config.can_write_outlook_categories()
+        {
+            self.load_outlook_master_categories();
+        }
         self.load_chats();
         self.refresh_calendar_reminders();
         if self.screen == Screen::Teams {
@@ -3879,6 +4041,232 @@ impl App {
                 next,
                 mode: ListUpdate::Append,
             })
+        });
+    }
+
+    fn load_outlook_master_categories(&self) {
+        let s = self.session.clone();
+        self.spawn(async move {
+            Ok(AppMessage::OutlookCategories(
+                mail::list_master_categories(&s.graph).await?,
+            ))
+        });
+    }
+
+    fn outlook_categories_ready(&mut self) -> bool {
+        if !self.session.config.outlook_categories {
+            self.status =
+                "Outlook categories are disabled; set M365_OUTLOOK_CATEGORIES=1 and sign in again"
+                    .into();
+            return false;
+        }
+        if !self.session.config.can_write_outlook_categories() {
+            self.status = "Outlook categories need MailboxSettings.ReadWrite in M365_SCOPES".into();
+            return false;
+        }
+        true
+    }
+
+    pub fn outlook_message_color_slots(&self, message: &MailMessage) -> Vec<usize> {
+        outlook_message_color_slots_for(message, &self.outlook.master_categories)
+    }
+
+    pub fn outlook_message_visible(&self, message: &MailMessage) -> bool {
+        self.outlook
+            .color_filter
+            .is_none_or(|filter| self.outlook_message_color_slots(message).contains(&filter))
+    }
+
+    pub fn outlook_visible_message_indices(&self) -> Vec<usize> {
+        self.outlook
+            .messages
+            .iter()
+            .enumerate()
+            .filter_map(|(index, message)| self.outlook_message_visible(message).then_some(index))
+            .collect()
+    }
+
+    fn ensure_outlook_filter_selection(&mut self) {
+        let visible = self.outlook_visible_message_indices();
+        if visible.is_empty() {
+            self.outlook.msg_sel = 0;
+            return;
+        }
+        if visible.contains(&self.outlook.msg_sel) {
+            return;
+        }
+        let previous = self.outlook.msg_sel;
+        self.outlook.msg_sel = visible
+            .iter()
+            .copied()
+            .find(|index| *index >= previous)
+            .unwrap_or_else(|| *visible.last().expect("visible list is not empty"));
+    }
+
+    pub(crate) fn outlook_color_filter_label(&self, slot: usize) -> String {
+        let names: Vec<&str> = self
+            .outlook
+            .master_categories
+            .iter()
+            .filter(|category| outlook_color_slot_for_preset(&category.color) == Some(slot))
+            .map(|category| category.display_name.trim())
+            .filter(|name| !name.is_empty())
+            .collect();
+
+        if names.is_empty() {
+            OUTLOOK_COLOR_SLOTS
+                .get(slot)
+                .map(|slot| slot.label.to_string())
+                .unwrap_or_else(|| "?".into())
+        } else {
+            names.join(", ")
+        }
+    }
+
+    fn set_outlook_color_filter(&mut self, slot: Option<usize>) {
+        if slot.is_none() {
+            self.outlook.color_filter = None;
+            self.ensure_outlook_filter_selection();
+            self.status = "Outlook category color filter cleared".into();
+            return;
+        }
+        if !self.outlook_categories_ready() {
+            return;
+        }
+        if !self.outlook.master_categories_loaded {
+            self.load_outlook_master_categories();
+            self.status = "Outlook categories are still loading".into();
+            return;
+        }
+        let slot = slot.expect("checked above");
+        if OUTLOOK_COLOR_SLOTS.get(slot).is_none() {
+            return;
+        }
+        self.outlook.color_filter = Some(slot);
+        self.ensure_outlook_filter_selection();
+        let visible = self.outlook_visible_message_indices().len();
+        let label = self.outlook_color_filter_label(slot);
+        self.status = format!(
+            "Outlook filter {} {}: {visible}/{} loaded messages",
+            slot + 1,
+            label,
+            self.outlook.messages.len()
+        );
+    }
+
+    fn open_outlook_categories(&mut self) {
+        if !self.outlook_categories_ready() {
+            return;
+        }
+        if !self.outlook.master_categories_loaded {
+            self.load_outlook_master_categories();
+            self.status = "Outlook categories are still loading".into();
+            return;
+        }
+        let Some(message_id) = self.current_mail().map(|message| message.id.clone()) else {
+            self.status = "select a visible message first".into();
+            return;
+        };
+        // Category names are server-authoritative and can be changed in OWA
+        // while m365-tui is running. Refresh the master list whenever the
+        // picker is opened instead of keeping the bootstrap snapshot forever.
+        self.load_outlook_master_categories();
+        self.last_mouse_click = None;
+        self.overlay = Some(Overlay::OutlookCategories { message_id, sel: 0 });
+    }
+
+    fn toggle_outlook_category(&mut self, message_id: &str, category_sel: usize) {
+        if self.outlook.category_write_pending {
+            self.status = "Outlook category update is still in progress".into();
+            return;
+        }
+        let Some(category) = self.outlook.master_categories.get(category_sel).cloned() else {
+            return;
+        };
+        let Some(message) = self
+            .outlook
+            .messages
+            .iter()
+            .find(|message| message.id == message_id)
+            .or_else(|| {
+                self.outlook
+                    .reading
+                    .as_ref()
+                    .filter(|message| message.id == message_id)
+            })
+        else {
+            self.status = "selected message is no longer loaded".into();
+            return;
+        };
+
+        let mut categories = message.categories.clone();
+        let removing = categories.iter().any(|name| name == &category.display_name);
+        if removing {
+            categories.retain(|name| name != &category.display_name);
+        } else {
+            categories.push(category.display_name.clone());
+        }
+
+        let s = self.session.clone();
+        let tx = self.tx.clone();
+        let message_id = message_id.to_string();
+        let status = format!(
+            "category {}: {}",
+            if removing { "removed" } else { "assigned" },
+            category.display_name
+        );
+        self.outlook.category_write_pending = true;
+        self.status = "updating Outlook categories...".into();
+        tokio::spawn(async move {
+            let error = mail::set_message_categories(&s.graph, &message_id, &categories)
+                .await
+                .err()
+                .map(|error| format!("{error:#}"));
+            let _ = tx
+                .send(AppMessage::OutlookMailCategoriesWriteFinished {
+                    message_id,
+                    categories,
+                    status,
+                    error,
+                })
+                .await;
+        });
+    }
+
+    fn set_outlook_category_color(&mut self, category_sel: usize, color_slot: usize) {
+        if self.outlook.category_write_pending {
+            self.status = "Outlook category update is still in progress".into();
+            return;
+        }
+        let Some(category) = self.outlook.master_categories.get(category_sel).cloned() else {
+            return;
+        };
+        let Some(slot) = OUTLOOK_COLOR_SLOTS.get(color_slot) else {
+            return;
+        };
+        let s = self.session.clone();
+        let tx = self.tx.clone();
+        let category_id = category.id;
+        let color = slot.preset.to_string();
+        let status = format!(
+            "category color: {} -> {}",
+            category.display_name, slot.label
+        );
+        self.outlook.category_write_pending = true;
+        self.status = "updating Outlook category color...".into();
+        tokio::spawn(async move {
+            let error = mail::set_master_category_color(&s.graph, &category_id, &color)
+                .await
+                .err()
+                .map(|error| format!("{error:#}"));
+            let _ = tx
+                .send(AppMessage::OutlookCategoryColorWriteFinished {
+                    category_id,
+                    color,
+                    status,
+                    error,
+                })
+                .await;
         });
     }
 
@@ -6299,6 +6687,7 @@ impl App {
                     .and_then(|id| self.outlook.messages.iter().position(|m| m.id == id))
                     .unwrap_or(self.outlook.msg_sel)
                     .min(self.outlook.messages.len().saturating_sub(1));
+                self.ensure_outlook_filter_selection();
             }
             AppMessage::MessageBody(m) => {
                 self.cancel_read_timer();
@@ -6344,6 +6733,105 @@ impl App {
                 }
                 self.status = format!("marked as {}", if read { "read" } else { "unread" });
                 self.load_folders();
+            }
+            AppMessage::OutlookCategories(categories) => {
+                // Messages carry category display names, while master categories
+                // have stable ids. If a category was renamed in Outlook/OWA,
+                // reconcile the already-loaded message snapshots by id so the
+                // server name immediately replaces the stale local name.
+                let renames: Vec<(String, String)> = categories
+                    .iter()
+                    .filter_map(|new_category| {
+                        self.outlook
+                            .master_categories
+                            .iter()
+                            .find(|old_category| old_category.id == new_category.id)
+                            .filter(|old_category| {
+                                old_category.display_name != new_category.display_name
+                            })
+                            .map(|old_category| {
+                                (
+                                    old_category.display_name.clone(),
+                                    new_category.display_name.clone(),
+                                )
+                            })
+                    })
+                    .collect();
+
+                let apply_renames = |message: &mut MailMessage| {
+                    for name in &mut message.categories {
+                        if let Some((_, new_name)) =
+                            renames.iter().find(|(old_name, _)| old_name == name)
+                        {
+                            *name = new_name.clone();
+                        }
+                    }
+                };
+                for message in &mut self.outlook.messages {
+                    apply_renames(message);
+                }
+                if let Some(message) = self.outlook.reading.as_mut() {
+                    apply_renames(message);
+                }
+
+                self.outlook.master_categories = categories;
+                self.outlook.master_categories_loaded = true;
+                self.ensure_outlook_filter_selection();
+            }
+            AppMessage::OutlookMailCategoriesWriteFinished {
+                message_id,
+                categories,
+                status,
+                error,
+            } => {
+                self.outlook.category_write_pending = false;
+                if let Some(error) = error {
+                    self.status = format!(
+                        "Outlook category update failed: {}",
+                        m365_core::util::graph_error_summary(&error)
+                    );
+                } else {
+                    if let Some(message) = self
+                        .outlook
+                        .messages
+                        .iter_mut()
+                        .find(|message| message.id == message_id)
+                    {
+                        message.categories = categories.clone();
+                    }
+                    if let Some(message) = self.outlook.reading.as_mut() {
+                        if message.id == message_id {
+                            message.categories = categories;
+                        }
+                    }
+                    self.ensure_outlook_filter_selection();
+                    self.status = status;
+                }
+            }
+            AppMessage::OutlookCategoryColorWriteFinished {
+                category_id,
+                color,
+                status,
+                error,
+            } => {
+                self.outlook.category_write_pending = false;
+                if let Some(error) = error {
+                    self.status = format!(
+                        "Outlook category color update failed: {}",
+                        m365_core::util::graph_error_summary(&error)
+                    );
+                } else {
+                    if let Some(category) = self
+                        .outlook
+                        .master_categories
+                        .iter_mut()
+                        .find(|category| category.id == category_id)
+                    {
+                        category.color = color;
+                    }
+                    self.ensure_outlook_filter_selection();
+                    self.status = status;
+                }
             }
             AppMessage::CalendarReminders(events) => {
                 self.calendar_reminder_events = events;
@@ -8598,6 +9086,8 @@ impl App {
                     | Overlay::NtfySnooze { .. }
                     | Overlay::Links
                     | Overlay::Attachments
+                    | Overlay::OutlookCategories { .. }
+                    | Overlay::OutlookCategoryColor { .. }
             )
         )
     }
@@ -8662,6 +9152,29 @@ impl App {
                 } else if let Some(Overlay::NtfySnooze { sel }) = self.overlay.as_ref() {
                     let next = step(*sel, delta, NTFY_SNOOZE_HOURS.len() + 1);
                     self.overlay = Some(Overlay::NtfySnooze { sel: next });
+                } else if let Some(Overlay::OutlookCategories { message_id, sel }) =
+                    self.overlay.as_ref()
+                {
+                    let message_id = message_id.clone();
+                    let next = step(*sel, delta, self.outlook.master_categories.len());
+                    self.overlay = Some(Overlay::OutlookCategories {
+                        message_id,
+                        sel: next,
+                    });
+                } else if let Some(Overlay::OutlookCategoryColor {
+                    message_id,
+                    category_sel,
+                    sel,
+                }) = self.overlay.as_ref()
+                {
+                    let message_id = message_id.clone();
+                    let category_sel = *category_sel;
+                    let next = step(*sel, delta, OUTLOOK_COLOR_SLOTS.len());
+                    self.overlay = Some(Overlay::OutlookCategoryColor {
+                        message_id,
+                        category_sel,
+                        sel: next,
+                    });
                 }
                 return;
             }
@@ -8698,6 +9211,67 @@ impl App {
                             if double_click {
                                 self.overlay = None;
                                 self.apply_ntfy_snooze_selection(index);
+                            }
+                        }
+                    }
+                    Some(crate::ui::MouseTarget::OutlookCategoryOption(index))
+                        if matches!(
+                            self.overlay.as_ref(),
+                            Some(Overlay::OutlookCategories { .. })
+                        ) =>
+                    {
+                        let state = match self.overlay.as_ref() {
+                            Some(Overlay::OutlookCategories { message_id, .. }) => {
+                                Some(message_id.clone())
+                            }
+                            _ => None,
+                        };
+                        if let Some(message_id) = state {
+                            if index < self.outlook.master_categories.len() {
+                                self.overlay = Some(Overlay::OutlookCategories {
+                                    message_id: message_id.clone(),
+                                    sel: index,
+                                });
+                                let double_click = self.mouse_left_click_is_double(Some(
+                                    crate::ui::MouseTarget::OutlookCategoryOption(index),
+                                ));
+                                if double_click {
+                                    self.toggle_outlook_category(&message_id, index);
+                                }
+                            }
+                        }
+                    }
+                    Some(crate::ui::MouseTarget::OutlookColorOption(index))
+                        if matches!(
+                            self.overlay.as_ref(),
+                            Some(Overlay::OutlookCategoryColor { .. })
+                        ) =>
+                    {
+                        let state = match self.overlay.as_ref() {
+                            Some(Overlay::OutlookCategoryColor {
+                                message_id,
+                                category_sel,
+                                ..
+                            }) => Some((message_id.clone(), *category_sel)),
+                            _ => None,
+                        };
+                        if let Some((message_id, category_sel)) = state {
+                            if index < OUTLOOK_COLOR_SLOTS.len() {
+                                self.overlay = Some(Overlay::OutlookCategoryColor {
+                                    message_id: message_id.clone(),
+                                    category_sel,
+                                    sel: index,
+                                });
+                                let double_click = self.mouse_left_click_is_double(Some(
+                                    crate::ui::MouseTarget::OutlookColorOption(index),
+                                ));
+                                if double_click {
+                                    self.set_outlook_category_color(category_sel, index);
+                                    self.overlay = Some(Overlay::OutlookCategories {
+                                        message_id,
+                                        sel: category_sel,
+                                    });
+                                }
                             }
                         }
                     }
@@ -8901,9 +9475,10 @@ impl App {
                         self.cancel_read_timer();
                     }
                     self.outlook_focus = OutlookFocus::Messages;
-                    if index < self.outlook.messages.len() {
-                        self.outlook.msg_sel = index;
-                        if index + 1 == self.outlook.messages.len() {
+                    let visible = self.outlook_visible_message_indices();
+                    if let Some(raw_index) = visible.get(index).copied() {
+                        self.outlook.msg_sel = raw_index;
+                        if index + 1 == visible.len() {
                             self.load_more_messages();
                         }
                         if double_click {
@@ -9296,6 +9871,20 @@ impl App {
     }
 
     fn on_key_outlook(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('0') => {
+                    self.set_outlook_color_filter(None);
+                    return;
+                }
+                KeyCode::Char(c @ '1'..='9') => {
+                    self.set_outlook_color_filter(Some((c as u8 - b'1') as usize));
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         match key.code {
             KeyCode::Tab => {
                 if self.outlook_focus == OutlookFocus::Reading {
@@ -9311,6 +9900,9 @@ impl App {
                 }
             }
             KeyCode::Char('g') => self.load_calendar_and_show(),
+            KeyCode::Char('C') if self.outlook_focus != OutlookFocus::Folders => {
+                self.open_outlook_categories();
+            }
             KeyCode::Char('c') => {
                 self.overlay = Some(Overlay::Compose(empty_compose()));
             }
@@ -9623,10 +10215,24 @@ impl App {
             // In the reading pane, j/k scroll the message body.
             OutlookFocus::Reading => self.outlook_scroll_reading(delta),
             OutlookFocus::Messages => {
-                let len = self.outlook.messages.len();
-                self.outlook.msg_sel = step(self.outlook.msg_sel, delta, len);
-                // Scrolling down onto the last row pulls the next page.
-                if delta > 0 && len > 0 && self.outlook.msg_sel == len - 1 {
+                let visible = self.outlook_visible_message_indices();
+                if visible.is_empty() {
+                    self.outlook.msg_sel = 0;
+                    if delta > 0 {
+                        self.load_more_messages();
+                    }
+                    return;
+                }
+                let current = visible
+                    .iter()
+                    .position(|index| *index == self.outlook.msg_sel)
+                    .unwrap_or(0);
+                let next = step(current, delta, visible.len());
+                self.outlook.msg_sel = visible[next];
+                // Reaching the final visible row pulls the next server page.
+                // If that page contains no matching color, another Down can
+                // continue paging without ever selecting a hidden message.
+                if delta > 0 && next + 1 == visible.len() {
                     self.load_more_messages();
                 }
             }
@@ -9687,7 +10293,8 @@ impl App {
     }
 
     fn current_mail(&self) -> Option<&MailMessage> {
-        self.outlook.messages.get(self.outlook.msg_sel)
+        let message = self.outlook.messages.get(self.outlook.msg_sel)?;
+        self.outlook_message_visible(message).then_some(message)
     }
 
     fn open_reply(&mut self, mode: ReplyMode) {
@@ -11017,6 +11624,101 @@ impl App {
                     self.status = "message deletion cancelled".into();
                 }
             },
+            Some(Overlay::OutlookCategories {
+                message_id,
+                mut sel,
+            }) => {
+                let max = self.outlook.master_categories.len().saturating_sub(1);
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        sel = sel.saturating_sub(1);
+                        self.overlay = Some(Overlay::OutlookCategories { message_id, sel });
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        sel = sel.saturating_add(1).min(max);
+                        self.overlay = Some(Overlay::OutlookCategories { message_id, sel });
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        self.overlay = Some(Overlay::OutlookCategories {
+                            message_id: message_id.clone(),
+                            sel,
+                        });
+                        self.toggle_outlook_category(&message_id, sel);
+                    }
+                    KeyCode::Char('e') => {
+                        let color_sel = self
+                            .outlook
+                            .master_categories
+                            .get(sel)
+                            .and_then(|category| outlook_color_slot_for_preset(&category.color))
+                            .unwrap_or(0);
+                        self.overlay = Some(Overlay::OutlookCategoryColor {
+                            message_id,
+                            category_sel: sel,
+                            sel: color_sel,
+                        });
+                    }
+                    KeyCode::Char('r') => {
+                        self.load_outlook_master_categories();
+                        self.status = "refreshing Outlook categories...".into();
+                        self.overlay = Some(Overlay::OutlookCategories { message_id, sel });
+                    }
+                    _ => self.overlay = Some(Overlay::OutlookCategories { message_id, sel }),
+                }
+            }
+            Some(Overlay::OutlookCategoryColor {
+                message_id,
+                category_sel,
+                mut sel,
+            }) => {
+                let max = OUTLOOK_COLOR_SLOTS.len().saturating_sub(1);
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        sel = sel.saturating_sub(1);
+                        self.overlay = Some(Overlay::OutlookCategoryColor {
+                            message_id,
+                            category_sel,
+                            sel,
+                        });
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        sel = sel.saturating_add(1).min(max);
+                        self.overlay = Some(Overlay::OutlookCategoryColor {
+                            message_id,
+                            category_sel,
+                            sel,
+                        });
+                    }
+                    KeyCode::Enter => {
+                        self.set_outlook_category_color(category_sel, sel);
+                        self.overlay = Some(Overlay::OutlookCategories {
+                            message_id,
+                            sel: category_sel,
+                        });
+                    }
+                    KeyCode::Char(c @ '1'..='9') => {
+                        let color_sel = (c as u8 - b'1') as usize;
+                        self.set_outlook_category_color(category_sel, color_sel);
+                        self.overlay = Some(Overlay::OutlookCategories {
+                            message_id,
+                            sel: category_sel,
+                        });
+                    }
+                    KeyCode::Char('b') => {
+                        self.overlay = Some(Overlay::OutlookCategories {
+                            message_id,
+                            sel: category_sel,
+                        });
+                    }
+                    _ => {
+                        self.overlay = Some(Overlay::OutlookCategoryColor {
+                            message_id,
+                            category_sel,
+                            sel,
+                        });
+                    }
+                }
+            }
             Some(Overlay::Attachments) => match key.code {
                 KeyCode::Char(c @ '1'..='9') => {
                     self.download_attachment((c as u8 - b'1') as usize);
@@ -11856,6 +12558,60 @@ pub fn filter_commands(query: &str) -> Vec<(&'static str, &'static str)> {
         })
         .copied()
         .collect()
+}
+
+#[cfg(test)]
+mod outlook_category_color_tests {
+    use super::{outlook_message_color_slots_for, MailMessage, OutlookCategory};
+
+    fn message(categories: &[&str]) -> MailMessage {
+        serde_json::from_value(serde_json::json!({
+            "id": "m1",
+            "categories": categories
+        }))
+        .expect("valid mail fixture")
+    }
+
+    fn category(name: &str, color: &str) -> OutlookCategory {
+        serde_json::from_value(serde_json::json!({
+            "id": format!("id-{name}"),
+            "displayName": name,
+            "color": color
+        }))
+        .expect("valid Outlook category fixture")
+    }
+
+    #[test]
+    fn fixed_priority_wins_over_message_category_order() {
+        let master = vec![
+            category("One", "preset0"),
+            category("Three", "preset3"),
+            category("Six", "preset8"),
+            category("Seven", "preset12"),
+        ];
+        let mail = message(&["Seven", "Six", "Three", "One"]);
+        let slots = outlook_message_color_slots_for(&mail, &master);
+        assert_eq!(slots, vec![0, 2, 5, 6]);
+        assert_eq!(&slots[..3], &[0, 2, 5]);
+        assert!(slots.contains(&6));
+    }
+
+    #[test]
+    fn duplicate_category_colors_use_one_slot() {
+        let master = vec![
+            category("Customer A", "preset7"),
+            category("Customer B", "preset7"),
+        ];
+        let mail = message(&["Customer A", "Customer B"]);
+        assert_eq!(outlook_message_color_slots_for(&mail, &master), vec![4]);
+    }
+
+    #[test]
+    fn colors_outside_fixed_palette_are_not_assigned_a_slot() {
+        let master = vec![category("Brown server category", "preset2")];
+        let mail = message(&["Brown server category"]);
+        assert!(outlook_message_color_slots_for(&mail, &master).is_empty());
+    }
 }
 
 #[cfg(test)]

@@ -4,9 +4,9 @@ use anyhow::Result;
 use serde_json::json;
 
 use crate::graph::{DeltaPage, GraphClient};
+use crate::models::{Attachment, MailFolder, MailMessage, OutlookCategory};
 use crate::util::{base64_encode, html_escape};
 use bytes::Bytes;
-use crate::models::{Attachment, MailFolder, MailMessage};
 
 /// List mail folders (Inbox, Sent Items, custom folders, ...).
 pub async fn list_folders(graph: &GraphClient) -> Result<Vec<MailFolder>> {
@@ -24,7 +24,6 @@ pub async fn list_child_folders(graph: &GraphClient, folder_id: &str) -> Result<
     graph.get_collection(&url).await
 }
 
-
 /// List the first page of messages in a folder, newest first. Returns the page
 /// and the `@odata.nextLink` for "load more" (if the folder has more).
 pub async fn list_messages(
@@ -34,7 +33,7 @@ pub async fn list_messages(
 ) -> Result<(Vec<MailMessage>, Option<String>)> {
     let path = format!(
         "me/mailFolders/{folder_id}/messages?$top={top}&$orderby=receivedDateTime desc\
-         &$select=id,subject,bodyPreview,from,toRecipients,receivedDateTime,isRead,hasAttachments,webLink"
+         &$select=id,subject,bodyPreview,from,toRecipients,receivedDateTime,isRead,hasAttachments,categories,webLink"
     );
     // Single page only — `$top` bounds it; we don't want to walk the whole folder.
     graph.get_page_with_next(&path).await
@@ -52,7 +51,7 @@ pub async fn list_messages_more(
 /// Fetch a single message including its full body.
 pub async fn get_message(graph: &GraphClient, id: &str) -> Result<MailMessage> {
     let path = format!(
-        "me/messages/{id}?$select=id,subject,body,bodyPreview,from,toRecipients,receivedDateTime,isRead,hasAttachments,webLink"
+        "me/messages/{id}?$select=id,subject,body,bodyPreview,from,toRecipients,receivedDateTime,isRead,hasAttachments,categories,webLink"
     );
     graph.get_json(&path).await
 }
@@ -66,7 +65,7 @@ pub async fn delta_messages(
 ) -> Result<DeltaPage<MailMessage>> {
     let path = match delta_link {
         Some(link) => link.to_string(),
-        None => format!("me/mailFolders/{folder_id}/messages/delta?$select=id,subject,bodyPreview,from,receivedDateTime,isRead"),
+        None => format!("me/mailFolders/{folder_id}/messages/delta?$select=id,subject,bodyPreview,from,receivedDateTime,isRead,categories"),
     };
     graph.delta(&path).await
 }
@@ -74,9 +73,8 @@ pub async fn delta_messages(
 /// List a message's attachments. `$select` keeps `contentBytes` out of the
 /// response so listing stays cheap regardless of attachment size.
 pub async fn list_attachments(graph: &GraphClient, message_id: &str) -> Result<Vec<Attachment>> {
-    let path = format!(
-        "me/messages/{message_id}/attachments?$select=id,name,contentType,size,isInline"
-    );
+    let path =
+        format!("me/messages/{message_id}/attachments?$select=id,name,contentType,size,isInline");
     graph.get_collection(&path).await
 }
 
@@ -99,7 +97,7 @@ pub async fn search(graph: &GraphClient, query: &str, top: u32) -> Result<Vec<Ma
     let escaped = query.replace('"', "");
     let path = format!(
         "me/messages?$search=\"{escaped}\"&$top={top}\
-         &$select=id,subject,bodyPreview,from,receivedDateTime,isRead"
+         &$select=id,subject,bodyPreview,from,receivedDateTime,isRead,categories"
     );
     graph.get_page(&path).await
 }
@@ -110,8 +108,52 @@ pub async fn mark_read(graph: &GraphClient, id: &str, read: bool) -> Result<()> 
         .await
 }
 
+/// Outlook's server-side master category list. Message resources carry only
+/// category display names; this list supplies the authoritative name -> color
+/// mapping and stable category ids used for color updates.
+pub async fn list_master_categories(graph: &GraphClient) -> Result<Vec<OutlookCategory>> {
+    graph
+        .get_collection("me/outlook/masterCategories?$select=id,displayName,color")
+        .await
+}
+
+/// Replace the categories assigned to one message. Graph identifies category
+/// assignments by the master category's server-side displayName.
+pub async fn set_message_categories(
+    graph: &GraphClient,
+    id: &str,
+    categories: &[String],
+) -> Result<()> {
+    graph
+        .patch(
+            &format!("me/messages/{id}"),
+            &json!({ "categories": categories }),
+        )
+        .await
+}
+
+/// Change only the color of an existing Outlook master category. Its name is
+/// intentionally never changed locally: displayName remains server-authoritative.
+pub async fn set_master_category_color(
+    graph: &GraphClient,
+    category_id: &str,
+    color: &str,
+) -> Result<()> {
+    graph
+        .patch(
+            &format!("me/outlook/masterCategories/{category_id}"),
+            &json!({ "color": color }),
+        )
+        .await
+}
+
 /// Send a new message.
-pub async fn send_mail(graph: &GraphClient, to: &[String], subject: &str, body: &str) -> Result<()> {
+pub async fn send_mail(
+    graph: &GraphClient,
+    to: &[String],
+    subject: &str,
+    body: &str,
+) -> Result<()> {
     let recipients: Vec<_> = to
         .iter()
         .map(|addr| json!({ "emailAddress": { "address": addr } }))
@@ -130,14 +172,20 @@ pub async fn send_mail(graph: &GraphClient, to: &[String], subject: &str, body: 
 /// Reply to a message (Graph fills quoting + recipients automatically).
 pub async fn reply(graph: &GraphClient, id: &str, comment: &str) -> Result<()> {
     graph
-        .post_action(&format!("me/messages/{id}/reply"), &json!({ "comment": comment }))
+        .post_action(
+            &format!("me/messages/{id}/reply"),
+            &json!({ "comment": comment }),
+        )
         .await
 }
 
 /// Reply-all to a message.
 pub async fn reply_all(graph: &GraphClient, id: &str, comment: &str) -> Result<()> {
     graph
-        .post_action(&format!("me/messages/{id}/replyAll"), &json!({ "comment": comment }))
+        .post_action(
+            &format!("me/messages/{id}/replyAll"),
+            &json!({ "comment": comment }),
+        )
         .await
 }
 

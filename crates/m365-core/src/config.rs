@@ -323,6 +323,9 @@ pub struct Config {
     /// Read and update Outlook/Teams Out of Office automatic replies.
     /// Off by default; adds delegated MailboxSettings.ReadWrite with default scopes.
     pub out_of_office: bool,
+    /// Display, assign and recolor Outlook master categories.
+    /// Off by default; adds delegated MailboxSettings.ReadWrite with default scopes.
+    pub outlook_categories: bool,
     /// Optional common root for persistent application cache/state.
     /// M365_CACHE_DIR wins over the deprecated M365_TEAMS_IMAGE_CACHE_DIR.
     /// If neither is set, Teams/UI persistence remains disabled.
@@ -375,6 +378,7 @@ impl Config {
         let teams_file_images = env_flag("M365_TEAMS_FILE_IMAGES");
         let directory_profile = env_flag("M365_DIRECTORY_PROFILE");
         let out_of_office = env_flag("M365_OUT_OF_OFFICE");
+        let outlook_categories = env_flag("M365_OUTLOOK_CATEGORIES");
         let new_cache_dir = std::env::var("M365_CACHE_DIR").ok();
         let deprecated_cache_dir = std::env::var("M365_TEAMS_IMAGE_CACHE_DIR").ok();
         let (cache_dir, cache_dir_source) =
@@ -387,8 +391,7 @@ impl Config {
         let teams_automation_peers = parse_teams_automation_peers(
             std::env::var("M365_TEAMS_AUTOMATION_PEERS").ok().as_deref(),
         );
-        let teams_application_high_priority =
-            env_flag("M365_TEAMS_APPLICATION_HIGH_PRIORITY");
+        let teams_application_high_priority = env_flag("M365_TEAMS_APPLICATION_HIGH_PRIORITY");
         let new_web_link_opener = std::env::var("M365_WEBLINK_OPENER").ok();
         let deprecated_meeting_opener = std::env::var("M365_MEETING_OPENER").ok();
         let (web_link_opener, web_link_opener_source) = resolve_web_link_opener_values(
@@ -451,7 +454,7 @@ impl Config {
                 if directory_profile {
                     s.push(DIRECTORY_PROFILE_SCOPE.to_string());
                 }
-                if out_of_office {
+                if out_of_office || outlook_categories {
                     s.push(MAILBOX_SETTINGS_WRITE_SCOPE.to_string());
                 }
                 s
@@ -549,6 +552,7 @@ impl Config {
             teams_file_images,
             directory_profile,
             out_of_office,
+            outlook_categories,
             cache_dir,
             cache_dir_source,
             cache_max_mb,
@@ -595,13 +599,10 @@ impl Config {
     ///
     /// Frontends should print this only after leaving any alternate-screen TUI.
     pub fn compatibility_warning(&self) -> Option<String> {
-        let warnings: Vec<String> = [
-            self.cache_warning(),
-            self.web_link_opener_source.warning(),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+        let warnings: Vec<String> = [self.cache_warning(), self.web_link_opener_source.warning()]
+            .into_iter()
+            .flatten()
+            .collect();
         (!warnings.is_empty()).then(|| warnings.join("\n\n"))
     }
 
@@ -627,6 +628,11 @@ impl Config {
 
     /// Whether the current token request includes mailbox-settings write access.
     pub fn can_write_out_of_office(&self) -> bool {
+        self.has_scope(MAILBOX_SETTINGS_WRITE_SCOPE)
+    }
+
+    /// Whether the current token request can manage Outlook master categories.
+    pub fn can_write_outlook_categories(&self) -> bool {
         self.has_scope(MAILBOX_SETTINGS_WRITE_SCOPE)
     }
 
@@ -677,9 +683,7 @@ fn parse_mouse_double_click_ms(raw: Option<&str>) -> Result<u64> {
     Ok(value)
 }
 
-fn parse_teams_automation_peers(
-    raw: Option<&str>,
-) -> std::collections::HashSet<String> {
+fn parse_teams_automation_peers(raw: Option<&str>) -> std::collections::HashSet<String> {
     raw.into_iter()
         .flat_map(|value| value.split(|ch: char| ch == ',' || ch.is_ascii_whitespace()))
         .map(str::trim)
@@ -697,10 +701,7 @@ fn resolve_cache_dir_values(
 
     match (new_raw, deprecated_raw) {
         (None, None) => (None, CacheDirSource::None),
-        (Some(new_value), None) => (
-            Some(PathBuf::from(new_value.trim())),
-            CacheDirSource::New,
-        ),
+        (Some(new_value), None) => (Some(PathBuf::from(new_value.trim())), CacheDirSource::New),
         (None, Some(deprecated_value)) => (
             Some(PathBuf::from(deprecated_value.trim())),
             CacheDirSource::DeprecatedOnly,
@@ -730,18 +731,14 @@ fn resolve_web_link_opener_values(
 
     match (new_value, deprecated_value) {
         (None, None) => (None, WebLinkOpenerSource::None),
-        (Some(new_value), None) => (
-            Some(new_value.to_string()),
-            WebLinkOpenerSource::New,
-        ),
+        (Some(new_value), None) => (Some(new_value.to_string()), WebLinkOpenerSource::New),
         (None, Some(deprecated_value)) => (
             Some(deprecated_value.to_string()),
             WebLinkOpenerSource::DeprecatedOnly,
         ),
-        (Some(new_value), Some(deprecated_value)) if new_value == deprecated_value => (
-            Some(new_value.to_string()),
-            WebLinkOpenerSource::BothSame,
-        ),
+        (Some(new_value), Some(deprecated_value)) if new_value == deprecated_value => {
+            (Some(new_value.to_string()), WebLinkOpenerSource::BothSame)
+        }
         (Some(new_value), Some(deprecated_value)) => (
             Some(new_value.to_string()),
             WebLinkOpenerSource::BothDifferent {
@@ -772,10 +769,9 @@ fn resolve_cache_max_values(
 
     match (new_raw, deprecated_raw) {
         (None, None) => Ok((DEFAULT_MB, CacheMaxSource::Default)),
-        (Some(new_value), None) => Ok((
-            parse("M365_CACHE_MAX_MB", new_value)?,
-            CacheMaxSource::New,
-        )),
+        (Some(new_value), None) => {
+            Ok((parse("M365_CACHE_MAX_MB", new_value)?, CacheMaxSource::New))
+        }
         (None, Some(deprecated_value)) => Ok((
             parse("M365_TEAMS_IMAGE_CACHE_MAX_MB", deprecated_value)?,
             CacheMaxSource::DeprecatedOnly,
@@ -955,6 +951,7 @@ mod tests {
             teams_file_images: false,
             directory_profile: false,
             out_of_office: false,
+            outlook_categories: false,
             cache_dir: None,
             cache_dir_source: CacheDirSource::None,
             cache_max_mb: 256,
@@ -1016,20 +1013,14 @@ mod tests {
             )
         );
         assert_eq!(
-            resolve_web_link_opener_values(
-                Some(" /usr/bin/firefox "),
-                Some("/usr/bin/firefox")
-            ),
+            resolve_web_link_opener_values(Some(" /usr/bin/firefox "), Some("/usr/bin/firefox")),
             (
                 Some("/usr/bin/firefox".to_string()),
                 WebLinkOpenerSource::BothSame
             )
         );
         assert_eq!(
-            resolve_web_link_opener_values(
-                Some("/usr/bin/firefox"),
-                Some("/usr/bin/chromium")
-            ),
+            resolve_web_link_opener_values(Some("/usr/bin/firefox"), Some("/usr/bin/chromium")),
             (
                 Some("/usr/bin/firefox".to_string()),
                 WebLinkOpenerSource::BothDifferent {
@@ -1167,7 +1158,9 @@ mod tests {
         assert!(resolve_cache_max_values(Some("0"), None).is_err());
         assert!(resolve_cache_max_values(None, Some("bogus")).is_err());
         assert_eq!(
-            resolve_cache_max_values(Some("32"), Some("bogus")).unwrap().0,
+            resolve_cache_max_values(Some("32"), Some("bogus"))
+                .unwrap()
+                .0,
             32,
             "deprecated value is ignored when the new value wins"
         );

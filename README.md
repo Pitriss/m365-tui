@@ -29,6 +29,9 @@ design notes, see [ARCHITECTURE.md](ARCHITECTURE.md).
 - Send and download attachments.
 - Large outgoing attachments are uploaded through Graph upload sessions.
 - Search mail.
+- Outlook categories with colour markers in the message list.
+- Filter messages by category colour with `Ctrl+1..9`; `Ctrl+0` clears the filter.
+- Assign or remove categories with `C` and change their colour with `e`.
 - Open links through the system browser or copy them to the clipboard.
 - Toggle a selected message read/unread with `u`.
 - Automatically mark an opened unread message as read after a configurable
@@ -246,6 +249,7 @@ not unexpectedly change the consent request for every user.
 | `Team.ReadBasic.All` | Teams and channel enumeration | `M365_TEAMS_CHANNELS=1` |
 | `Presence.ReadWrite` | Set or publish your own presence | `M365_PRESENCE_WRITE=1` or `M365_PRESENCE_PRIMARY=1` |
 | `MailboxSettings.ReadWrite` | Read/set Outlook + Teams Out of Office automatic replies | `M365_OUT_OF_OFFICE=1` |
+| `MailboxSettings.ReadWrite` | Outlook categories | `M365_OUTLOOK_CATEGORIES=1` |
 | `Files.Read.All` | Regular Teams image files from OneDrive / SharePoint | `M365_TEAMS_FILE_IMAGES=1` |
 
 If `M365_SCOPES` is set explicitly, optional permissions are **not**
@@ -411,6 +415,19 @@ the configured token cache, so an application restart or unexpected exit does
 not reset or extend the selected snooze interval.
 
 ### Outlook
+
+#### Categories
+
+Enable Outlook categories with `M365_OUTLOOK_CATEGORIES=1`. This requires the
+delegated `MailboxSettings.ReadWrite` permission.
+
+Up to three category colours are shown before each message. Category names are
+always taken directly from Outlook.
+
+- `C` — assign or remove categories from the selected message
+- `e` — change the selected category colour
+- `Ctrl+1..9` — filter messages by category colour
+- `Ctrl+0` — clear the filter
 
 #### Delayed read marking
 
