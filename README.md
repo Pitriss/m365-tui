@@ -24,12 +24,14 @@ design notes, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 - Read plain-text and HTML mail directly in the terminal.
 - Browse nested Outlook folders as a compact tree.
+- Keep selected root folders at the top or bottom of the folder list.
 - Folder and application-level unread indicators.
 - Compose, reply, reply-all, and forward.
 - Send and download attachments.
 - Large outgoing attachments are uploaded through Graph upload sessions.
 - Search mail.
 - Outlook categories with colour markers in the message list.
+- Category changes made in Outlook Web are picked up automatically for loaded messages.
 - Filter messages by category colour with `Ctrl+1..9`; `Ctrl+0` clears the filter.
 - Assign or remove categories with `C` and change their colour with `e`.
 - Open links through the system browser or copy them to the clipboard.
@@ -422,12 +424,29 @@ Enable Outlook categories with `M365_OUTLOOK_CATEGORIES=1`. This requires the
 delegated `MailboxSettings.ReadWrite` permission.
 
 Up to three category colours are shown before each message. Category names are
-always taken directly from Outlook.
+always taken directly from Outlook. Changes made in Outlook Web are updated
+automatically for messages already loaded in m365-tui.
 
 - `C` — assign or remove categories from the selected message
 - `e` — change the selected category colour
 - `Ctrl+1..9` — filter messages by category colour
 - `Ctrl+0` — clear the filter
+
+#### Folder order
+
+Root folders can optionally be moved to the top or bottom of the Outlook folder
+list:
+
+```dotenv
+M365_OUTLOOK_FOLDERS_TOP=inbox,sentitems,drafts
+M365_OUTLOOK_FOLDERS_BOTTOM=archive,conversationhistory,junkemail
+```
+
+Well-known folder names work regardless of the mailbox language. Custom root
+folders can be specified by their exact name; use `name:` to force a literal
+name, for example `name:Archive`.
+
+Invalid entries are ignored and do not prevent Outlook from loading.
 
 #### Delayed read marking
 
