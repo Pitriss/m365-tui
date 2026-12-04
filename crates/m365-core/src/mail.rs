@@ -64,6 +64,16 @@ pub async fn get_message(graph: &GraphClient, id: &str) -> Result<MailMessage> {
     graph.get_json(&path).await
 }
 
+/// Fetch one message with the same fields used by the folder message list.
+///
+/// Delta updates can contain only the properties that changed. Re-fetching the
+/// affected item before merging prevents a partial delta object from replacing
+/// a complete row in the TUI, without downloading the full message body.
+pub async fn get_message_summary(graph: &GraphClient, id: &str) -> Result<MailMessage> {
+    let path = format!("me/messages/{id}?$select=id,subject,bodyPreview,from,toRecipients,receivedDateTime,isRead,hasAttachments,categories,webLink");
+    graph.get_json(&path).await
+}
+
 /// Incremental sync of a folder. Pass `None` for the first call, then feed back
 /// the returned `delta_link` on each subsequent poll. `initial_since` bounds only
 /// the first round to the already-loaded message window.

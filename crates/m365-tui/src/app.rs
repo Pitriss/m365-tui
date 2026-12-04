@@ -4314,6 +4314,7 @@ impl App {
 
         let generation = self.outlook.messages_delta_generation;
         let delta_link = self.outlook.messages_delta_link.clone();
+        let incremental = delta_link.is_some();
         let initial_since = delta_link.is_none().then_some(oldest_rfc3339);
         self.outlook.messages_delta_pending = true;
 
@@ -4327,13 +4328,43 @@ impl App {
             )
             .await
             {
-                Ok(page) => Ok(AppMessage::OutlookDelta {
-                    folder_id,
-                    generation,
-                    since_ms: oldest_ms,
-                    items: page.items,
-                    delta_link: page.delta_link,
-                }),
+                Ok(mut page) => {
+                    // Graph delta updates are allowed to contain only changed
+                    // properties. Never let such a fragment replace a complete
+                    // message row. Subsequent delta rounds are normally tiny,
+                    // so hydrate each changed item with one body-free GET. The
+                    // initial bounded round is already a normal representation;
+                    // only hydrate an obviously partial item there.
+                    for item in &mut page.items {
+                        if item.removed.is_some()
+                            || (!incremental && item.received_date_time.is_some())
+                        {
+                            continue;
+                        }
+
+                        let message_id = item.id.clone();
+                        match mail::get_message_summary(&s.graph, &message_id).await {
+                            Ok(full) => *item = full,
+                            Err(error) => {
+                                return Ok(AppMessage::OutlookDeltaFailed {
+                                    folder_id,
+                                    generation,
+                                    error: format!(
+                                        "hydrating Outlook delta message {message_id}: {error:#}"
+                                    ),
+                                });
+                            }
+                        }
+                    }
+
+                    Ok(AppMessage::OutlookDelta {
+                        folder_id,
+                        generation,
+                        since_ms: oldest_ms,
+                        items: page.items,
+                        delta_link: page.delta_link,
+                    })
+                }
                 Err(error) => Ok(AppMessage::OutlookDeltaFailed {
                     folder_id,
                     generation,
