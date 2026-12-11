@@ -142,6 +142,11 @@ pub enum AppMessage {
         chat_id: String,
         messages: Vec<ChatMessage>,
     },
+    /// Older Graph history fetched by F7 after an exact personal-account peer match.
+    ContactHistoryLoaded {
+        chat_id: String,
+        messages: Vec<ChatMessage>,
+    },
     /// Result of one rate-limited accelerated/background chat poll.
     HotChatPollFinished {
         chat_id: String,
@@ -208,7 +213,7 @@ pub enum AppMessage {
     /// Fresh read-only data for the F6 diagnostics overlay.
     DiagnosticsLoaded(DiagnosticsRemote),
     /// Fresh read-only data for the selected-contact F7 diagnostics overlay.
-    ContactDiagnosticsLoaded(ContactDiagnosticsRemote),
+    ContactDiagnosticsLoaded(Box<ContactDiagnosticsRemote>),
     /// Newest inbox messages, fetched purely to drive notifications.
     InboxPeek(Vec<MailMessage>),
     /// Attachments of the open mail message.
@@ -447,6 +452,8 @@ const STATUS_TICKS_TO_LIVE: u32 = 5;
 /// How many items to fetch per page — mail messages and Teams messages alike.
 /// Scrolling to the end of a list pulls the next page of this size.
 pub const PAGE_SIZE: u32 = 50;
+/// Maximum startup history scanned for a personal-account contact name.
+const CONTACT_NAME_HISTORY_LIMIT: usize = 100;
 
 /// How an incoming page of items updates the list already on screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1570,6 +1577,10 @@ pub struct App {
     pub contact_diagnostics_max_scroll: std::cell::Cell<u16>,
     /// Raw selected chat id used only for fresh read-only F7 probes; never rendered/exported.
     contact_diagnostics_chat_id: Option<String>,
+    /// Opaque peer user ID from the selected chat roster, used to match message senders.
+    contact_diagnostics_peer_user_id: Option<String>,
+    /// Opaque chat membership ID used only for the direct Graph member probe.
+    contact_diagnostics_member_resource_id: Option<String>,
     /// Raw Graph user id used only for the live F7 probe; never rendered/exported.
     contact_diagnostics_user_id: Option<String>,
     /// Raw Teams user MRI candidate retained only for read-only UPS probing.
@@ -1590,6 +1601,8 @@ pub struct App {
     pub teams_unread: bool,
     /// Whether the automatic Teams conversation-cache warm-up has been queued.
     chat_cache_warmup_started: bool,
+    /// Cached conversation pages received before the signed-in Graph identity is ready.
+    pending_contact_history: std::collections::HashMap<String, Vec<ChatMessage>>,
     /// Last left-click target and timestamp used for application-level double-click detection.
     last_mouse_click: Option<(crate::ui::MouseTarget, std::time::Instant)>,
     /// Attachment row selected by a mouse click in the Outlook attachment popup.
@@ -3137,6 +3150,8 @@ impl App {
             contact_diagnostics_scroll: 0,
             contact_diagnostics_max_scroll: std::cell::Cell::new(0),
             contact_diagnostics_chat_id: None,
+            contact_diagnostics_peer_user_id: None,
+            contact_diagnostics_member_resource_id: None,
             contact_diagnostics_user_id: None,
             contact_diagnostics_mri: None,
             contact_diagnostics_lookup_address: None,
@@ -3146,6 +3161,7 @@ impl App {
             read_timer_generation: 0,
             teams_unread: false,
             chat_cache_warmup_started: false,
+            pending_contact_history: std::collections::HashMap::new(),
             last_mouse_click: None,
             attachment_sel: None,
             presence_sel: 0,
@@ -3626,6 +3642,9 @@ impl App {
             remote: None,
         };
         self.contact_diagnostics_chat_id = Some(chat_id);
+        self.contact_diagnostics_peer_user_id = member_id.map(str::to_string);
+        self.contact_diagnostics_member_resource_id =
+            member_resource_id.map(str::to_string);
         self.contact_diagnostics_user_id = probe_user_id;
         self.contact_diagnostics_mri = mri_candidate;
         self.contact_diagnostics_lookup_address = lookup_address;
@@ -3640,6 +3659,7 @@ impl App {
         let s = self.session.clone();
         let tx = self.tx.clone();
         let chat_id = self.contact_diagnostics_chat_id.clone();
+        let member_resource_id = self.contact_diagnostics_member_resource_id.clone();
         let me_id = self.me.as_ref().map(|me| me.id.clone());
         let user_id = self.contact_diagnostics_user_id.clone();
         let lookup_address = self.contact_diagnostics_lookup_address.clone();
@@ -3648,6 +3668,7 @@ impl App {
             .contact_diagnostics
             .member_type
             .eq_ignore_ascii_case("microsoftAccountUserConversationMember");
+        let expected_peer_user_id = self.contact_diagnostics_peer_user_id.clone();
         let enabled = self.session.config.presence_read;
         let supported = self.contact_diagnostics.presence_supported;
 
@@ -3677,10 +3698,63 @@ impl App {
                     };
 
                     let messages_name = match chats::list_messages(&s.graph, chat_id, 25).await {
-                        Ok((messages, _)) => Ok(crate::diagnostics::contact_messages_name_probe(
-                            &messages,
-                            me_id.as_deref(),
-                        )),
+                        Ok((mut messages, mut next_link)) => {
+                            const MESSAGE_PROBE_LIMIT: usize = 100;
+                            let mut pages_scanned = 1usize;
+                            let mut scan_error = None;
+
+                            while messages.len() < MESSAGE_PROBE_LIMIT {
+                                let Some(link) = next_link.take() else {
+                                    break;
+                                };
+
+                                match chats::list_messages_more(&s.graph, &link).await {
+                                    Ok((mut page, next)) => {
+                                        if page.is_empty() {
+                                            next_link = None;
+                                            break;
+                                        }
+                                        let remaining = MESSAGE_PROBE_LIMIT - messages.len();
+                                        if page.len() > remaining {
+                                            page.truncate(remaining);
+                                        }
+                                        messages.append(&mut page);
+                                        pages_scanned += 1;
+                                        next_link = next;
+                                    }
+                                    Err(error) => {
+                                        scan_error = Some(
+                                            crate::diagnostics::safe_graph_error(&error),
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+
+                            let more_available = next_link.is_some();
+                            let has_exact_peer_name = peer_display_name_from_messages(
+                                &messages,
+                                me_id.as_deref(),
+                                expected_peer_user_id.as_deref(),
+                            )
+                            .is_some();
+                            if has_exact_peer_name {
+                                let _ = tx
+                                    .send(AppMessage::ContactHistoryLoaded {
+                                        chat_id: chat_id.to_string(),
+                                        messages: messages.clone(),
+                                    })
+                                    .await;
+                            }
+                            Ok(crate::diagnostics::contact_messages_name_probe(
+                                &messages,
+                                me_id.as_deref(),
+                                expected_peer_user_id.as_deref(),
+                                pages_scanned,
+                                more_available,
+                                scan_error,
+                            ))
+                        }
                         Err(error) => Err(crate::diagnostics::safe_graph_error(&error)),
                     };
 
@@ -3689,6 +3763,16 @@ impl App {
                     let error = "selected chat id unavailable".to_string();
                     (Err(error.clone()), Err(error.clone()), Err(error))
                 };
+
+            let member_detail = match (chat_id.as_deref(), member_resource_id.as_deref()) {
+                (Some(chat_id), Some(member_id)) => {
+                    Some(match chats::get_member(&s.graph, chat_id, member_id).await {
+                        Ok(member) => Ok(crate::diagnostics::contact_member_detail_probe(&member)),
+                        Err(error) => Err(crate::diagnostics::safe_graph_error(&error)),
+                    })
+                }
+                _ => None,
+            };
 
             let presence_read_all = match s.auth.access_token().await {
                 Ok(_) => s
@@ -3786,7 +3870,7 @@ impl App {
             };
 
             let _ = tx
-                .send(AppMessage::ContactDiagnosticsLoaded(
+                .send(AppMessage::ContactDiagnosticsLoaded(Box::new(
                     ContactDiagnosticsRemote {
                         generated_at: chrono::Utc::now(),
                         presence_read_all,
@@ -3796,8 +3880,9 @@ impl App {
                         expanded_name,
                         members_name,
                         messages_name,
+                        member_detail,
                     },
-                ))
+                )))
                 .await;
         });
     }
@@ -5064,7 +5149,14 @@ impl App {
     }
 
     fn warm_teams_conversation_caches(&mut self, chats_list: &[Chat]) {
-        if self.chat_cache_warmup_started || !self.session.config.teams_cache_warmup {
+        // The MSA roster can contain two personal-account members. We need
+        // /me to distinguish our own account from the peer before scanning.
+        // If Chats arrives first, Whoami retries this warm-up after /me loads.
+        if !should_start_teams_cache_warmup(
+            self.me.is_some(),
+            self.chat_cache_warmup_started,
+            self.session.config.teams_cache_warmup,
+        ) {
             return;
         }
         let Some(cache_root) = self.session.config.cache_dir.clone() else {
@@ -5074,16 +5166,40 @@ impl App {
         let selected_id = self.teams_selected_chat().map(|chat| chat.id.clone());
         let last_chat_id = self.teams.last_chat_id.clone();
 
-        let mut ordered: Vec<(String, Option<String>)> = Vec::new();
+        let me_id = self.me.as_ref().map(|me| me.id.as_str());
+        let mut ordered: Vec<(String, Option<String>, Option<String>)> = Vec::new();
         let mut seen = std::collections::HashSet::new();
 
         let mut push_chat = |chat: &Chat| {
             if seen.insert(chat.id.clone()) {
+                let personal_peer_id = chat
+                    .chat_type
+                    .as_deref()
+                    .filter(|kind| kind.eq_ignore_ascii_case("oneOnOne"))
+                    .and_then(|_| {
+                        let candidates: Vec<&str> = chat
+                            .members
+                            .iter()
+                            .filter(|member| {
+                                member.odata_type.as_deref().is_some_and(|kind| {
+                                    kind.ends_with("microsoftAccountUserConversationMember")
+                                })
+                            })
+                            .filter_map(|member| member.user_id.as_deref())
+                            .filter(|id| {
+                                !id.trim().is_empty()
+                                    && me_id.is_some_and(|me| !id.eq_ignore_ascii_case(me))
+                            })
+                            .collect();
+                        (candidates.len() == 1).then(|| candidates[0].to_string())
+                    });
+
                 ordered.push((
                     chat.id.clone(),
                     chat.last_message_preview
                         .as_ref()
                         .and_then(|preview| preview.id.clone()),
+                    personal_peer_id,
                 ));
             }
         };
@@ -5109,7 +5225,7 @@ impl App {
         let cache_max_bytes = self.session.config.cache_max_mb.saturating_mul(1024 * 1024);
 
         tokio::spawn(async move {
-            for (chat_id, latest_id) in ordered {
+            for (chat_id, latest_id, personal_peer_id) in ordered {
                 let read_root = cache_root.clone();
                 let read_chat_id = chat_id.clone();
                 let cached = match tokio::task::spawn_blocking(move || {
@@ -5149,6 +5265,14 @@ impl App {
                     );
                 }
 
+                let cached_has_peer_name = cached.as_ref().is_some_and(|(messages, _)| {
+                    personal_peer_id.as_deref().is_some_and(|peer_id| {
+                        has_named_message_from_peer(messages, peer_id)
+                    })
+                });
+                let cached_has_full_peer_window = cached.as_ref().is_some_and(|(messages, _)| {
+                    personal_peer_id.is_some() && messages.len() >= CONTACT_NAME_HISTORY_LIMIT
+                });
                 let cache_is_current = cached.as_ref().is_some_and(|(messages, _)| match latest_id
                     .as_deref()
                 {
@@ -5157,7 +5281,11 @@ impl App {
                     }
                     None => true,
                 });
-                if cache_is_current {
+                if cache_is_current
+                    && (personal_peer_id.is_none()
+                        || cached_has_peer_name
+                        || cached_has_full_peer_window)
+                {
                     continue;
                 }
 
@@ -5165,7 +5293,7 @@ impl App {
                     let _permit = limiter.acquire(&s.graph, &chat_id).await;
                     chats::list_messages(&s.graph, &chat_id, PAGE_SIZE).await
                 };
-                let (messages, _) = match page {
+                let (mut messages, mut next_link) = match page {
                     Ok(page) => page,
                     Err(error) => {
                         tracing::warn!(
@@ -5178,10 +5306,52 @@ impl App {
                     }
                 };
 
-                // Graph returns newest-first; persistent storage expects the
-                // app's oldest-first ordering and reverses it for JSON.
+                // A personal-account 1:1 may expose its displayName only on an
+                // older message. Warm the same bounded history window used by
+                // F7, but only for MSA peers whose current cache has no name.
+                if personal_peer_id.is_some() {
+                    while messages.len() < CONTACT_NAME_HISTORY_LIMIT {
+                        let Some(link) = next_link.take() else {
+                            break;
+                        };
+                        let _permit = limiter.acquire(&s.graph, &chat_id).await;
+                        match chats::list_messages_more(&s.graph, &link).await {
+                            Ok((mut older, next)) => {
+                                if older.is_empty() {
+                                    break;
+                                }
+                                let remaining = CONTACT_NAME_HISTORY_LIMIT - messages.len();
+                                older.truncate(remaining);
+                                messages.append(&mut older);
+                                next_link = next;
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    "Teams personal-chat history warm-up stopped for {chat_id}: {error:#}"
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                // Graph returns newest-first. For MSA chats merge the freshly
+                // scanned window with older cached history so refreshing the
+                // cache cannot discard a previously learned sender name.
                 let mut oldest_first = messages.clone();
                 oldest_first.reverse();
+                if personal_peer_id.is_some() {
+                    if let Some((cached_messages, _)) = cached.as_ref() {
+                        let mut cached_oldest_first = cached_messages.clone();
+                        cached_oldest_first.reverse();
+                        oldest_first = reconcile_authoritative_message_window(
+                            oldest_first,
+                            cached_oldest_first,
+                        );
+                    }
+                }
+                let mut messages_for_app = oldest_first.clone();
+                messages_for_app.reverse();
 
                 let write_root = cache_root.clone();
                 let write_chat_id = chat_id.clone();
@@ -5214,7 +5384,10 @@ impl App {
                 }
 
                 let _ = tx
-                    .send(AppMessage::ChatCacheWarmed { chat_id, messages })
+                    .send(AppMessage::ChatCacheWarmed {
+                        chat_id,
+                        messages: messages_for_app,
+                    })
                     .await;
 
                 // Sequential fetching already limits concurrency; this tiny gap
@@ -6075,6 +6248,60 @@ impl App {
                 Err(error) => {
                     tracing::warn!(
                         "Teams conversation cache writer task failed for {chat_id}: {error}"
+                    );
+                }
+            }
+        });
+    }
+
+    /// Merge a freshly fetched newest-first history window into the persistent
+    /// conversation cache without discarding older pages already stored there.
+    fn persist_teams_conversation_history(
+        &self,
+        chat_id: &str,
+        mut newest_first: Vec<ChatMessage>,
+    ) {
+        let Some(cache_root) = self.session.config.cache_dir.clone() else {
+            return;
+        };
+        if newest_first.is_empty() {
+            return;
+        }
+
+        newest_first.reverse();
+        let chat_id = chat_id.to_string();
+        let cache_max_bytes = self.session.config.cache_max_mb.saturating_mul(1024 * 1024);
+
+        tokio::spawn(async move {
+            let cache_chat_id = chat_id.clone();
+            match tokio::task::spawn_blocking(move || {
+                let existing = load_teams_conversation_cache(&cache_root, &cache_chat_id)?
+                    .map(|(mut messages, _)| {
+                        messages.reverse();
+                        messages
+                    })
+                    .unwrap_or_default();
+                let merged = reconcile_authoritative_message_window(newest_first, existing);
+                store_teams_conversation_cache(
+                    &cache_root,
+                    &cache_chat_id,
+                    &merged,
+                    cache_max_bytes,
+                )
+            })
+            .await
+            {
+                Ok(Ok(())) => {
+                    tracing::debug!("Teams conversation history cache merged for {chat_id}");
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        "Teams conversation history cache merge failed for {chat_id}: {error}"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "Teams conversation history cache merge task failed for {chat_id}: {error}"
                     );
                 }
             }
@@ -6949,10 +7176,20 @@ impl App {
                     u.best_email().unwrap_or("")
                 );
                 self.me = Some(u);
+                // Cache warm-up can finish before the parallel /me request. Replay
+                // those pages now that peer matching has the signed-in user ID.
+                let pending = std::mem::take(&mut self.pending_contact_history);
+                for (chat_id, messages) in pending {
+                    let learned_peer_id = self.remember_contact_from_messages(&chat_id, &messages);
+                    if learned_peer_id {
+                        self.load_contact_presences(&[]);
+                    }
+                }
                 let chats = self.teams.chats.clone();
                 if !chats.is_empty() {
                     self.remember_contacts_from_chats(&chats);
                     self.load_contact_presences(&chats);
+                    self.warm_teams_conversation_caches(&chats);
                 }
             }
             AppMessage::Folders {
@@ -7560,9 +7797,15 @@ impl App {
                 }
             }
             AppMessage::ChatCacheWarmed { chat_id, messages } => {
-                let learned_peer_id = self.remember_contact_from_messages(&chat_id, &messages);
-                if learned_peer_id {
-                    self.load_contact_presences(&[]);
+                if self.me.is_none() {
+                    // /me and the conversation-cache warm-up run concurrently.
+                    // Do not discard cached history if the cache event wins the race.
+                    self.pending_contact_history.insert(chat_id.clone(), messages.clone());
+                } else {
+                    let learned_peer_id = self.remember_contact_from_messages(&chat_id, &messages);
+                    if learned_peer_id {
+                        self.load_contact_presences(&[]);
+                    }
                 }
 
                 let still_previewing = self.screen == Screen::Teams
@@ -7573,6 +7816,29 @@ impl App {
 
                 if still_previewing {
                     self.set_teams_messages(messages, None, ListUpdate::Replace);
+                }
+            }
+            AppMessage::ContactHistoryLoaded { chat_id, messages } => {
+                // The F7 scanner sends this only after finding a displayName on
+                // a sender whose opaque ID exactly matches the MSA roster peer.
+                // Reuse the normal learning path so list labels and profile views
+                // use the same source and safety checks as ordinary chat loading.
+                if self.teams.chats.iter().any(|chat| chat.id == chat_id) {
+                    self.remember_contact_from_messages(&chat_id, &messages);
+                    if self
+                        .teams
+                        .contact_names
+                        .get(&chat_id)
+                        .is_some_and(|name| !name.trim().is_empty())
+                    {
+                        self.persist_teams_conversation_history(&chat_id, messages);
+                        if self.contact_diagnostics_chat_id.as_deref() == Some(chat_id.as_str()) {
+                            self.contact_diagnostics.cached_name_available = true;
+                            self.contact_diagnostics.list_label_source =
+                                "cached / learned contact name".into();
+                        }
+                        tracing::info!("Teams contact name learned from exact peer message history");
+                    }
                 }
             }
             AppMessage::Teams(t) => self.teams.teams = t,
@@ -7709,7 +7975,7 @@ impl App {
                 self.diagnostics.loading = false;
             }
             AppMessage::ContactDiagnosticsLoaded(remote) => {
-                self.contact_diagnostics.remote = Some(remote);
+                self.contact_diagnostics.remote = Some(*remote);
                 self.contact_diagnostics.loading = false;
             }
             AppMessage::InboxPeek(items) => self.notify_for_mail(&items),
@@ -12792,6 +13058,29 @@ fn teams_notification_label(
         .unwrap_or_else(|| chat.label(me_id))
 }
 
+fn should_start_teams_cache_warmup(
+    me_loaded: bool,
+    already_started: bool,
+    enabled: bool,
+) -> bool {
+    me_loaded && !already_started && enabled
+}
+
+/// Check whether the bounded conversation history already contains a name
+/// from the exact personal-account peer ID.
+fn has_named_message_from_peer(messages: &[ChatMessage], peer_id: &str) -> bool {
+    messages
+        .iter()
+        .filter_map(|message| message.from.as_ref()?.user.as_ref())
+        .any(|user| {
+            user.id.as_deref() == Some(peer_id)
+                && user
+                    .display_name
+                    .as_deref()
+                    .is_some_and(|name| !name.trim().is_empty())
+        })
+}
+
 /// Return the first non-empty displayName found on any message from the peer.
 ///
 /// Some external / Microsoft personal-account messages omit displayName while
@@ -13611,6 +13900,14 @@ mod tests {
         parse_recipients, reconcile_authoritative_message_window, step,
     };
     use m365_core::models::{ChatMessage, MailMessage};
+
+    #[test]
+    fn teams_cache_warmup_waits_for_me_when_chats_arrive_first() {
+        assert!(!super::should_start_teams_cache_warmup(false, false, true));
+        assert!(super::should_start_teams_cache_warmup(true, false, true));
+        assert!(!super::should_start_teams_cache_warmup(true, true, true));
+        assert!(!super::should_start_teams_cache_warmup(true, false, false));
+    }
 
     #[test]
     fn mouse_wheel_steps_exactly_one_row() {

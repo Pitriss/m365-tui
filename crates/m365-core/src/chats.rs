@@ -74,6 +74,31 @@ pub async fn list_members(
         .await
 }
 
+/// Fetch one exact chat membership resource by its opaque membership ID.
+pub async fn get_member(
+    graph: &GraphClient,
+    chat_id: &str,
+    membership_id: &str,
+) -> Result<ConversationMember> {
+    let chat_id = encode_graph_path_segment(chat_id);
+    let membership_id = encode_graph_path_segment(membership_id);
+    graph
+        .get_json(&format!("chats/{chat_id}/members/{membership_id}"))
+        .await
+}
+
+fn encode_graph_path_segment(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
 pub fn looks_like_user_guid(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.len() != 36 {
@@ -1043,6 +1068,19 @@ pub async fn reference_file_bytes(
     }))
 }
 
+
+#[cfg(test)]
+mod chat_member_path_tests {
+    use super::encode_graph_path_segment;
+
+    #[test]
+    fn opaque_membership_id_is_encoded_as_one_path_segment() {
+        assert_eq!(
+            encode_graph_path_segment("MCMjMCMjYWJj/def+ghi=="),
+            "MCMjMCMjYWJj%2Fdef%2Bghi%3D%3D"
+        );
+    }
+}
 
 #[cfg(test)]
 mod reference_search_tests {

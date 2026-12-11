@@ -62,12 +62,24 @@ pub struct ContactMembersNameProbe {
 #[derive(Debug, Clone)]
 pub struct ContactMessagesNameProbe {
     pub messages_scanned: usize,
+    pub pages_scanned: usize,
+    pub more_available: bool,
+    pub messages_with_sender: usize,
+    pub messages_without_sender: usize,
     pub peer_messages: usize,
     pub peer_messages_with_display_name: usize,
-    pub peer_message_found: bool,
+    pub unmatched_aad_sender_messages: usize,
     pub sender_display_name: bool,
     pub sender_id_shape: String,
     pub sender_type: String,
+    pub scan_error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ContactMemberDetailProbe {
+    pub member_type: String,
+    pub display_name: Option<String>,
+    pub user_id_shape: String,
 }
 
 #[derive(Debug, Clone)]
@@ -80,6 +92,7 @@ pub struct ContactDiagnosticsRemote {
     pub expanded_name: Result<ContactChatNameProbe, String>,
     pub members_name: Result<ContactMembersNameProbe, String>,
     pub messages_name: Result<ContactMessagesNameProbe, String>,
+    pub member_detail: Option<Result<ContactMemberDetailProbe, String>>,
 }
 
 #[derive(Debug, Default)]
@@ -148,6 +161,20 @@ fn safe_identity_type(value: Option<&str>) -> String {
     }
 }
 
+pub fn contact_member_detail_probe(member: &ConversationMember) -> ContactMemberDetailProbe {
+    let member_type = member
+        .odata_type
+        .as_deref()
+        .and_then(|value| value.rsplit('.').next())
+        .map(|value| value.trim_start_matches('#'));
+
+    ContactMemberDetailProbe {
+        member_type: safe_identity_type(member_type),
+        display_name: nonempty(member.display_name.as_deref()).map(str::to_string),
+        user_id_shape: identifier_shape(member.user_id.as_deref()).to_string(),
+    }
+}
+
 pub fn contact_chat_name_probe(chat: &Chat, me_id: Option<&str>) -> ContactChatNameProbe {
     let peer = peer_member(&chat.members, me_id);
     let preview_user = chat
@@ -209,38 +236,65 @@ pub fn contact_members_name_probe(
 pub fn contact_messages_name_probe(
     messages: &[ChatMessage],
     me_id: Option<&str>,
+    expected_peer_id: Option<&str>,
+    pages_scanned: usize,
+    more_available: bool,
+    scan_error: Option<String>,
 ) -> ContactMessagesNameProbe {
-    let peers: Vec<_> = messages
+    let senders: Vec<_> = messages
         .iter()
         .filter_map(|message| message.from.as_ref()?.user.as_ref())
-        .filter(|user| {
-            me_id
-                .map(|id| user.id.as_deref() != Some(id))
-                .unwrap_or(true)
+        .collect();
+    let peer_senders: Vec<_> = senders
+        .iter()
+        .copied()
+        .filter(|user| match expected_peer_id {
+            Some(peer_id) => user.id.as_deref() == Some(peer_id),
+            None => me_id.is_some_and(|id| user.id.as_deref() != Some(id)),
         })
         .collect();
-
-    let named_peer = peers
+    let named_peer = peer_senders
         .iter()
         .copied()
         .find(|user| nonempty(user.display_name.as_deref()).is_some());
-    let representative_peer = named_peer.or_else(|| peers.first().copied());
-    let peer_messages_with_display_name = peers
+    let representative_peer = named_peer.or_else(|| peer_senders.first().copied());
+    let peer_messages_with_display_name = peer_senders
         .iter()
         .filter(|user| nonempty(user.display_name.as_deref()).is_some())
         .count();
+    let unmatched_aad_sender_messages = if let Some(peer_id) = expected_peer_id {
+        messages
+            .iter()
+            .filter_map(|message| message.from.as_ref()?.user.as_ref())
+            .filter(|user| {
+                me_id.is_some_and(|id| user.id.as_deref() != Some(id))
+                    && user.id.as_deref() != Some(peer_id)
+                    && user
+                        .user_identity_type
+                        .as_deref()
+                        .is_some_and(|kind| kind.eq_ignore_ascii_case("aadUser"))
+            })
+            .count()
+    } else {
+        0
+    };
 
     ContactMessagesNameProbe {
         messages_scanned: messages.len(),
-        peer_messages: peers.len(),
+        pages_scanned,
+        more_available,
+        messages_with_sender: senders.len(),
+        messages_without_sender: messages.len().saturating_sub(senders.len()),
+        peer_messages: peer_senders.len(),
         peer_messages_with_display_name,
-        peer_message_found: !peers.is_empty(),
+        unmatched_aad_sender_messages,
         sender_display_name: named_peer.is_some(),
         sender_id_shape: identifier_shape(representative_peer.and_then(|user| user.id.as_deref()))
             .to_string(),
         sender_type: safe_identity_type(
             representative_peer.and_then(|user| user.user_identity_type.as_deref()),
         ),
+        scan_error,
     }
 }
 
@@ -757,23 +811,36 @@ pub fn contact_text(app: &App) -> String {
 
     match state.remote.as_ref().map(|remote| &remote.messages_name) {
         Some(Ok(probe)) => {
-            out.push(row("Recent messages probe", "● loaded"));
+            out.push(row("Message history probe", "● loaded"));
             out.push(row("Messages scanned", probe.messages_scanned.to_string()));
-            out.push(row("Peer messages", probe.peer_messages.to_string()));
+            out.push(row("Pages scanned", probe.pages_scanned.to_string()));
             out.push(row(
-                "Peer messages with displayName",
+                "More history available",
+                yes_no(probe.more_available, "yes (limit reached)", "no"),
+            ));
+            out.push(row("Messages with sender", probe.messages_with_sender.to_string()));
+            out.push(row(
+                "Messages without sender",
+                probe.messages_without_sender.to_string(),
+            ));
+            out.push(row("Exact peer messages", probe.peer_messages.to_string()));
+            out.push(row(
+                "Exact peer messages with displayName",
                 probe.peer_messages_with_display_name.to_string(),
             ));
             out.push(row(
-                "Recent peer message",
-                yes_no(probe.peer_message_found, "found", "not found"),
+                "Unmatched aadUser senders",
+                probe.unmatched_aad_sender_messages.to_string(),
             ));
             out.push(row(
-                "Any peer sender displayName",
+                "Exact peer sender displayName",
                 yes_no(probe.sender_display_name, "available", "unavailable"),
             ));
-            out.push(row("Recent sender ID", &probe.sender_id_shape));
-            out.push(row("Recent sender type", &probe.sender_type));
+            out.push(row("Exact peer ID shape", &probe.sender_id_shape));
+            out.push(row("Exact peer sender type", &probe.sender_type));
+            if let Some(error) = probe.scan_error.as_deref() {
+                out.push(row("Older-page scan error", compact_error(error)));
+            }
         }
         Some(Err(error)) => out.push(row(
             "Recent messages probe",
@@ -785,6 +852,40 @@ pub fn contact_text(app: &App) -> String {
                 "? loading"
             } else {
                 "? not loaded"
+            },
+        )),
+    }
+    out.push(String::new());
+
+    out.push("Graph member detail".into());
+    match state
+        .remote
+        .as_ref()
+        .and_then(|remote| remote.member_detail.as_ref())
+    {
+        Some(Ok(probe)) => {
+            out.push(row("Direct member resource", "● loaded"));
+            out.push(row("Direct member type", &probe.member_type));
+            out.push(row(
+                "Direct member displayName",
+                probe.display_name.as_deref().unwrap_or("○ unavailable"),
+            ));
+            out.push(row("Direct member userId", &probe.user_id_shape));
+        }
+        Some(Err(error)) => out.push(row(
+            "Direct member resource",
+            format!("× {}", compact_error(error)),
+        )),
+        None => out.push(row(
+            "Direct member resource",
+            if state.member_type.eq_ignore_ascii_case("microsoftAccountUserConversationMember") {
+                if state.loading {
+                    "? loading"
+                } else {
+                    "○ no membership ID"
+                }
+            } else {
+                "not applicable"
             },
         )),
     }
@@ -1303,8 +1404,10 @@ pub fn save_contact_log(text: &str) -> anyhow::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{
-        compact_error, identifier_shape, is_presence_mri_candidate, safe_graph_error_text,
+        compact_error, contact_member_detail_probe, contact_messages_name_probe,
+        identifier_shape, is_presence_mri_candidate, safe_graph_error_text,
     };
+    use m365_core::models::{ChatMessage, ConversationMember};
 
     #[test]
     fn compact_error_is_single_line_and_bounded() {
@@ -1312,6 +1415,102 @@ mod tests {
         let result = compact_error(&value);
         assert!(!result.contains('\n'));
         assert!(result.chars().count() <= 121);
+    }
+
+    #[test]
+    fn message_name_probe_matches_only_the_roster_peer() {
+        let messages: Vec<ChatMessage> = serde_json::from_value(serde_json::json!([
+            {
+                "id": "1",
+                "from": { "user": {
+                    "id": "c4e05f66-261e-42a3-b590-df5eb4fb54fd",
+                    "displayName": "Workflow identity",
+                    "userIdentityType": "aadUser"
+                }}
+            },
+            {
+                "id": "2",
+                "from": { "user": {
+                    "id": "47885ff3e9ffcead",
+                    "displayName": "Jira Notifier",
+                    "userIdentityType": "unknownFutureValue"
+                }}
+            },
+            {
+                "id": "3",
+                "from": { "user": {
+                    "id": "me-id",
+                    "displayName": "Me"
+                }}
+            },
+            { "id": "4" }
+        ]))
+        .unwrap();
+
+        let probe = contact_messages_name_probe(
+            &messages,
+            Some("me-id"),
+            Some("47885ff3e9ffcead"),
+            2,
+            true,
+            None,
+        );
+
+        assert_eq!(probe.messages_scanned, 4);
+        assert_eq!(probe.pages_scanned, 2);
+        assert!(probe.more_available);
+        assert_eq!(probe.messages_with_sender, 3);
+        assert_eq!(probe.messages_without_sender, 1);
+        assert_eq!(probe.peer_messages, 1);
+        assert_eq!(probe.peer_messages_with_display_name, 1);
+        assert_eq!(probe.unmatched_aad_sender_messages, 1);
+        assert!(probe.sender_display_name);
+        assert_eq!(probe.sender_id_shape, "opaque non-GUID");
+    }
+
+    #[test]
+    fn message_name_probe_does_not_infer_peer_without_roster_match() {
+        let messages: Vec<ChatMessage> = serde_json::from_value(serde_json::json!([
+            {
+                "id": "1",
+                "from": { "user": {
+                    "id": "c4e05f66-261e-42a3-b590-df5eb4fb54fd",
+                    "displayName": "Workflow identity",
+                    "userIdentityType": "aadUser"
+                }}
+            }
+        ]))
+        .unwrap();
+
+        let probe = contact_messages_name_probe(
+            &messages,
+            Some("me-id"),
+            Some("47885ff3e9ffcead"),
+            1,
+            false,
+            None,
+        );
+
+        assert_eq!(probe.peer_messages, 0);
+        assert_eq!(probe.peer_messages_with_display_name, 0);
+        assert!(!probe.sender_display_name);
+        assert_eq!(probe.unmatched_aad_sender_messages, 1);
+    }
+
+    #[test]
+    fn direct_member_probe_extracts_only_safe_identity_fields() {
+        let member: ConversationMember = serde_json::from_value(serde_json::json!({
+            "@odata.type": "#microsoft.graph.microsoftAccountUserConversationMember",
+            "id": "membership-secret",
+            "displayName": "Jira Notifier",
+            "userId": "47885ff3e9ffcead"
+        }))
+        .unwrap();
+
+        let probe = contact_member_detail_probe(&member);
+        assert_eq!(probe.member_type, "microsoftAccountUserConversationMember");
+        assert_eq!(probe.display_name.as_deref(), Some("Jira Notifier"));
+        assert_eq!(probe.user_id_shape, "opaque non-GUID");
     }
 
     #[test]
